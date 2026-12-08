@@ -46,7 +46,7 @@ GOLDEN = os.path.join(HERE, "golden", "jax_kernel_golden.npz")
 TOL_F64 = 1e-8        # measured ~5e-10 on real data
 TOL_F32 = 2e-4        # measured ~5e-6 on real data, a bit more on tiny-chi² synthetics
 TOL_GRAD = 1e-6       # normwise relative gradient error, f64
-KNOWN_FITNESS_JAX_NORMALIZE_BUG = {(True, True)}   # (log, smear) - see test_models_batch_builder_vs_refnx
+KNOWN_FITNESS_JAX_NORMALIZE_BUG = set()   # (log, smear) combos with a known fitness_jax normalize bug; fixed
 CMA_WORSE = 1.05      # a new CMA-ES run may be at most 5 % worse than golden (per energy)
 
 

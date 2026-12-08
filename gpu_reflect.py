@@ -1056,7 +1056,7 @@ class ModelsBatchBuilder:
 
         if self.use_smearing and self.use_log:
             kernel = _fused_smeared_log_f32_jit if self.use_f32_abeles else _fused_smeared_log_jit
-            return kernel(
+            chi2 = kernel(
                 self._q_quad_pad_gpu, self._combo_gpu,
                 self._y_log_pad_gpu, self._y_err_log_pad_gpu, self._mask_gpu,
                 layers, scale, bkg,
