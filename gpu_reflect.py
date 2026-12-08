@@ -33,7 +33,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 jax.config.update("jax_enable_x64", True)
 
-from refnx.reflect._jax_reflect import jabeles, jabeles_scan
+from refnx.reflect._jax_reflect import jabeles, jabeles_scan, jabeles_f32
 from refnx.reflect.reflect_model import gauss_legendre
 
 # Resolution-smearing constants (must match refnx)
@@ -249,63 +249,14 @@ _fused_unsmeared_linear_jit = jit(
 
 
 # ---------------------------------------------------------------------------
-# float32 (complex64) Abeles path — ~8x faster than complex128 on GPU.
+# float32 (complex64) Parratt path — much faster than complex128 on GPU.
 # Accuracy: max relative chi2 error ~0.1% vs float64; sufficient for CMA-ES
 # population ranking. Final best-solution chi2 is re-evaluated in float64.
 # ---------------------------------------------------------------------------
 
-def _jabeles_scan_f32(q, layers, scale=1.0, bkg=0, threads=0):
-    """jabeles_scan using complex64 arithmetic."""
-    qvals = q.astype(jnp.float32)
-    flatq = qvals.ravel()
-    nlayers = layers.shape[0] - 2
-    npnts = flatq.size
-
-    sld = jnp.zeros(nlayers + 2, jnp.complex64)
-    sld = sld.at[1:].add(
-        ((layers[1:, 1] - layers[0, 1]) + 1j * (jnp.abs(layers[1:, 2]) + TINY)).astype(
-            jnp.complex64
-        ) * jnp.float32(1.0e-6)
-    )
-
-    kn = jnp.sqrt(
-        flatq[:, jnp.newaxis].astype(jnp.complex64) ** 2 / 4.0 - 4.0 * jnp.pi * sld
-    )
-    damping = jnp.exp(
-        -2.0 * kn[:, :-1] * kn[:, 1:] * layers[1:, 3].astype(jnp.float32) ** 2
-    )
-    rj = (kn[:, :-1] - kn[:, 1:]) / (kn[:, :-1] + kn[:, 1:]) * damping
-
-    ones_row = jnp.ones((1, npnts), jnp.complex64)
-    if nlayers:
-        phase = jnp.exp(
-            kn[:, 1:-1] * jnp.complex64(1j) * jnp.abs(layers[1:-1, 0].astype(jnp.float32))
-        )
-        mi00_stk = jnp.concatenate([ones_row, phase.T], axis=0)
-    else:
-        mi00_stk = ones_row
-
-    mi11_stk = jnp.float32(1.0) / mi00_stk
-    rj_T = rj.T
-    mi01_stk = rj_T * mi00_stk
-    mi10_stk = rj_T * mi11_stk
-
-    def step(carry, x):
-        m00, m01, m10, m11 = carry
-        n00, n01, n10, n11 = x
-        return (
-            m00 * n00 + m01 * n10,
-            m00 * n01 + m01 * n11,
-            m10 * n00 + m11 * n10,
-            m10 * n01 + m11 * n11,
-        ), None
-
-    init = (mi00_stk[0], mi01_stk[0], mi10_stk[0], mi11_stk[0])
-    (m00, _, m10, _), _ = jax.lax.scan(
-        step, init, (mi00_stk[1:], mi01_stk[1:], mi10_stk[1:], mi11_stk[1:])
-    )
-    r = m10 / m00
-    return jnp.real(jnp.reshape(r * jnp.conj(r), qvals.shape)).astype(jnp.float64) * scale + bkg
+# The complex64 Parratt kernel now lives in the refnx fork (jabeles_f32); this alias keeps
+# the old name for existing callers.
+_jabeles_scan_f32 = jabeles_f32
 
 
 def _jabeles_f32_pos(q, layers, scale, bkg):
