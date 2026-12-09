@@ -23,6 +23,7 @@ gpu_mcmc.py (apply_params_jax, _jabeles_pos / _jabeles_smeared_pos) so
 GPU acceleration is inherited automatically.
 """
 
+import contextlib
 import os
 import sys
 import time
@@ -59,6 +60,76 @@ from gpu_reflect import (
     _jabeles_smeared_pos,
 )
 from gpu_mcmc import apply_params_jax
+
+
+# ---------------------------------------------------------------------------
+# Optional: generate JAXNS shell points in small parallel chunks
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _parallel_shell_points(chunk):
+    """
+    Temporarily make JAXNS generate its per-iteration shell points ``chunk`` at a time.
+
+    Stock JAXNS (jaxns.nested_samplers.sharded.sharded_static.get_samples) runs the
+    shell points one after another in a ``lax.scan``, so every likelihood call is a
+    single-point evaluation and the GPU is mostly idle.  Here the scan walks over
+    chunks of ``chunk`` points that are vmapped together.  The per-point PRNG keys are
+    unchanged, so log Z / samples are identical to stock (up to floating point).
+
+    Larger chunks are NOT better: vmapped lanes wait for the slowest lane in each
+    slice-shrinkage loop.  Measured on Brewer8 oxygen (25 free params, GL-17 smearing,
+    new Parratt kernel): chunk 2 is ~1.4x faster than stock at 100 and 400 live points,
+    chunk 8 ~1.2-1.3x, chunk 50 ~1.1x, chunk 200 slower than stock.  The effective
+    chunk is gcd(chunk, shell size), shell size = num_live_points * shell_fraction.
+
+    chunk <= 1 leaves JAXNS untouched.
+    """
+    chunk = int(chunk or 0)
+    if chunk <= 1:
+        yield
+        return
+    try:
+        import jaxns.nested_samplers.sharded.sharded_static as SS
+        from jax.experimental.shard_map import shard_map
+        from jax._src.partition_spec import PartitionSpec
+        from jaxns.internals.maps import tree_device_put
+        original = SS.get_samples
+    except Exception as exc:  # JAXNS layout changed: fall back to stock behaviour
+        warnings.warn(f"parallel_chunk unavailable with this JAXNS version ({exc!r}); using stock sampler.")
+        yield
+        return
+
+    from functools import partial
+    import math
+
+    def get_samples_chunked(key, mesh, sampler, sampler_state, log_L_contour, num_samples):
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(PartitionSpec('shard',), PartitionSpec(), PartitionSpec()),
+                 out_specs=(PartitionSpec('shard',), PartitionSpec('shard',)), check_rep=False)
+        def inner(sample_keys, log_L_contour, sampler_state):
+            n = sample_keys.shape[0]
+            c = math.gcd(n, chunk)
+            one = lambda k: sampler.get_sample(key=k, log_L_constraint=log_L_contour,
+                                               sampler_state=sampler_state)
+            vone = jax.vmap(one)
+            keys = sample_keys.reshape((n // c, c) + sample_keys.shape[1:])
+            _, (sample, phantom) = jax.lax.scan(lambda carry, ks: (carry, vone(ks)), None, keys)
+            merge = lambda x: x.reshape((n,) + x.shape[2:])
+            sample = jax.tree.map(merge, sample)
+            phantom = jax.tree.map(merge, phantom)
+            phantom = jax.tree.map(
+                lambda x: jax.lax.reshape(x, (int(np.prod(np.shape(x)[:2])),) + np.shape(x)[2:]), phantom)
+            return sample, phantom
+
+        keys = tree_device_put(jax.random.split(key, num_samples), mesh, ('shard',))
+        return inner(keys, log_L_contour, sampler_state)
+
+    SS.get_samples = get_samples_chunked
+    try:
+        yield
+    finally:
+        SS.get_samples = original
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +336,7 @@ def run_nested_sampling(
     use_log_space=True,
     verbose=True,
     normalize=False,
+    parallel_chunk=0,
 ):
     """
     Run JAXNS nested sampling on a refnx reflectometry Objective.
@@ -283,6 +355,8 @@ def run_nested_sampling(
     n_posterior_samples: number of equally-weighted posterior draws (default 2000)
     use_log_space      : compute chi² in log10 reflectivity space (default True)
     verbose            : show JAXNS progress (default True)
+    parallel_chunk     : if >= 2, generate shell points in vmapped chunks of this many (identical
+                         results, ~1.4x faster with 2; see _parallel_shell_points). 0 = stock JAXNS.
 
     Returns
     -------
@@ -315,8 +389,9 @@ def run_nested_sampling(
 
     key = jax.random.PRNGKey(seed)
     t0 = time.perf_counter()
-    termination_reason, state = ns(key)
-    results = ns.to_results(termination_reason, state)
+    with _parallel_shell_points(parallel_chunk):
+        termination_reason, state = ns(key)
+        results = ns.to_results(termination_reason, state)
     elapsed = time.perf_counter() - t0
 
     # Resample to equal weights
@@ -546,6 +621,7 @@ def run_global_nested_sampling(
     use_log_space=True,
     verbose=True,
     normalize=False,
+    parallel_chunk=0,
 ):
     """
     Run JAXNS nested sampling on a GlobalObjective.
@@ -573,6 +649,8 @@ def run_global_nested_sampling(
     use_log_space      : compute chi² in log10 reflectivity space (default True)
     verbose            : show JAXNS progress
     normalize          : if True, divide each objective's chi² by n_q
+    parallel_chunk     : if >= 2, vmap shell points in chunks of this size (identical results, ~1.4x faster
+                         with 2; see _parallel_shell_points). 0 = stock JAXNS.
 
     Returns
     -------
@@ -600,8 +678,9 @@ def run_global_nested_sampling(
 
     key = jax.random.PRNGKey(seed)
     t0 = time.perf_counter()
-    termination_reason, state = ns(key)
-    results = ns.to_results(termination_reason, state)
+    with _parallel_shell_points(parallel_chunk):
+        termination_reason, state = ns(key)
+        results = ns.to_results(termination_reason, state)
     elapsed = time.perf_counter() - t0
 
     key2 = jax.random.PRNGKey(seed + 1)

@@ -333,6 +333,26 @@ def test_jaxns_likelihood():
         assert abs(got - r) <= TOL_F64 * abs(r), f"JAXNS loglike {got} vs {r}"
 
 
+def test_jaxns_parallel_chunk_matches_stock():
+    """parallel_chunk only changes how shell points are batched: same keys -> same evidence/samples."""
+    from gpu_nested_sampler import run_nested_sampling, _parallel_shell_points
+    import jaxns.nested_samplers.sharded.sharded_static as SS
+    stock_fn = SS.get_samples
+    with _parallel_shell_points(2):
+        assert SS.get_samples is not stock_fn, "chunked sampler not installed"
+    with _parallel_shell_points(1):
+        assert SS.get_samples is stock_fn, "chunk<=1 must leave JAXNS untouched"
+    o = make_objective(40, 13, n_inner=2, log=True, smear=True)
+    kw = dict(max_samples=600, num_live_points=40, seed=3, verbose=False, n_posterior_samples=200)
+    r0 = run_nested_sampling(o, **kw)
+    r2 = run_nested_sampling(o, parallel_chunk=2, **kw)
+    assert SS.get_samples is stock_fn, "patch must be undone after the run"
+    assert r0.total_likelihood_evaluations == r2.total_likelihood_evaluations, \
+        (r0.total_likelihood_evaluations, r2.total_likelihood_evaluations)
+    assert abs(r0.log_Z_mean - r2.log_Z_mean) <= 1e-6 * max(abs(r0.log_Z_mean), 1.0), (r0.log_Z_mean, r2.log_Z_mean)
+    assert np.allclose(r0.posterior_mean, r2.posterior_mean, rtol=1e-6, atol=1e-9)
+
+
 # ---------------------------------------------------------------------------
 # 4. CMA-ES end to end on synthetics (behavioural, not bit-exact)
 # ---------------------------------------------------------------------------
