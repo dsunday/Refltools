@@ -156,7 +156,7 @@ def cmd_run(a):
                 "patience": a.patience, "n_restarts": a.restarts, "seed": a.seed}
     elif k == "jaxns":
         over = {"num_live_points": a.live, "max_samples": a.max_samples,
-                "seed": a.seed}
+                "seed": a.seed, "parallel_chunk": a.parallel_chunk}
     else:
         over = {"n_chains": a.chains, "max_samples": a.max_samples,
                 "n_warmup": a.warmup, "seed": a.seed}
@@ -831,6 +831,8 @@ def main(argv=None):
     s.add_argument("--seed", type=int)
     s.add_argument("--live", type=int, help="jaxns live points")
     s.add_argument("--max-samples", type=int)
+    s.add_argument("--parallel-chunk", type=int,
+                   help="jaxns: shell points vmapped per chunk (default 2; 0 = stock JAXNS)")
     s.add_argument("--chains", type=int, help="nuts chains")
     s.add_argument("--warmup", type=int, help="nuts warmup steps")
     s.add_argument("--normalize", action="store_true")

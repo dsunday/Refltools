@@ -30,8 +30,10 @@ DEFAULT_SETTINGS = {
     "nuts":  {"n_chains": 4, "n_warmup": 500, "samples_per_chunk": 200,
               "min_samples": 500, "max_samples": 5000, "rhat_threshold": 1.05,
               "ess_min": 200, "normalize": True},
+    # parallel_chunk=2: shell points vmapped in pairs (~1.4x faster, identical results);
+    # 0 = stock JAXNS.  See gpu_nested_sampler._parallel_shell_points.
     "jaxns": {"max_samples": 100_000, "num_live_points": 500, "seed": 0,
-              "n_posterior_samples": 2000, "normalize": True},
+              "n_posterior_samples": 2000, "normalize": True, "parallel_chunk": 2},
 }
 
 

@@ -74,6 +74,7 @@ Any older notebook h5 can be read by plot/fits/nuts/jaxns commands via
 | "uncertainty with a ±5% RMSE cutoff" | `plot stoich-accept --name N --tol-pct 5` (+ `plots.stoich_accepted(p, N, 5)` for the table: counts, atom and mass fractions, density of every candidate within +tol% of the best). Report ranges of ρ, element ratios and mass fractions, and flag counts whose accepted range touches the grid edge (range is then a lower bound on the uncertainty). Split residual windows: `energy_mask=[[270, 284], [310, 330]]`. |
 | "use the JAXNS fits as the stoichiometry target" | `from rsoxr_harness.stoich import sld_from_jaxns_cache; sld_from_jaxns_cache(cache_dir, "SOC", out_csv)` → posterior-median (or `stat="mean"`) SLD + std per energy from notebook `*_jaxns_<E>.npz` caches (e.g. `BrewerN_Fit_NB/ALS_Fits/BrewerN/Uncertainty_M1/`); use out_csv as the stoich source. There is no density "initial guess" — density is bounded-optimised per candidate; centre `density_range` on the user's guess and say so. If the best count sits at a range edge (check `plot stoich-counts`), say the optimum is outside the grid and offer a wider/ratio search (fix one atom, e.g. O=1). |
 | "stoichiometry plots" | `plot stoich-results --name N` (top-N bars + KK real/imag), `stoich-density` (RMSE vs ρ), `stoich-counts [--baseline C=40 ...]` (RMSE vs each count/multiplier, others at best), `stoich-overlay --name N [--sim FORMULA:RHO ...]` or `--source S --sim ...` (simulate without fitting). Results in `<project>/stoich/<name>/` (results.csv, best.json, best_kk_sld.csv = KK-consistent SLD of the best formula, registrable as a material). |
+| (JAXNS speed) | `parallel_chunk` (default 2, `--parallel-chunk N`, 0 = stock) vmaps the sampler's shell points in pairs: ~1.4x faster, bit-identical results; larger chunks are slower (lane waste). Don't raise it. |
 | "run JAXNS / NUTS on Model3 at 285–290" | confirm (time!), `run jaxns\|nuts -p P --model Model3 --erange 285 290 --gpu N --detach` |
 | "uncertainty results / evidence" | `unc -p P --models ...`; plots `uncertainty`, `posterior`, `evidence`, `corner` |
 
@@ -143,7 +144,8 @@ only the starting table is shared otherwise — say so.
    and `status` to pick a free GPU; use `--detach` and poll `status`
    (or wait on the job json with a background loop). Rough times on this box:
    CMA-ES popsize 500, 4 energies ≈ 30 s (early stop); JAXNS 500 live points ≈
-   30 min **per energy**; NUTS ≈ 2–3 min per energy. Warn before multi-hour jobs.
+   30 min **per energy** (measured before the Dec 2026 kernel/`parallel_chunk`
+   speedups, ~2x faster now — re-measure before quoting); NUTS ≈ 2–3 min per energy. Warn before multi-hour jobs.
 4. **Figures:** after every `plot`, `Read` the PNG to check it, then give the
    user a clickable markdown link to the file (they cannot see images you Read).
    Describe what it shows in 2–4 lines.

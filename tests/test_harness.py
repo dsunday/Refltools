@@ -916,7 +916,7 @@ def test_cli_plots():
 # M4: uncertainty (CPU, tiny settings)
 # ---------------------------------------------------------------------------
 
-_TINY_JAXNS = {"num_live_points": 25, "max_samples": 600, "seed": 0,
+_TINY_JAXNS = {"num_live_points": 25, "max_samples": 600, "seed": 0, "parallel_chunk": 2,
                "n_posterior_samples": 200, "normalize": True}
 _TINY_NUTS = {"n_chains": 2, "n_warmup": 50, "samples_per_chunk": 50,
               "min_samples": 50, "max_samples": 100, "rhat_threshold": 1.5,
