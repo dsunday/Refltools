@@ -109,3 +109,12 @@ def response_arrays(cache_dir, E, x_seed, formula, density, window):
     info = (f"fast response matrix (grid cache {os.path.basename(gpath)}, {calls} kkcalc transforms, "
             f"backend {_backend()})")
     return {"x0": x0, "s0": s0, "i0": x0.copy(), "M": M, "N": N}, info
+
+
+def load_offsets(cache_dir, E, formula):
+    """(a, ai_ends) cached by ``response_arrays`` for this formula and grid, or None."""
+    path = os.path.join(cache_dir, f"kkoff_{formula}_{grid_key(E)}.npz")
+    if not os.path.exists(path):
+        return None
+    o = np.load(path)
+    return o["a"], o["ai_ends"]

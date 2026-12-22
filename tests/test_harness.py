@@ -1822,6 +1822,52 @@ def _optics_recipe(name="O1", shared=True, mix=None, peaks=True, scale=(0.7, 1.3
                                     scale_bounds=(0.5, 2.0)))
 
 
+def test_escan_density_as_fit_parameter():
+    """density_bounds on a KK layer: ρ is a smooth parameter of the one fit (sld = ρ·a + M x_int, isld ends = ρ·ai).
+    A free-density Problem evaluated at ρ' equals a Problem built at fixed ρ' (same interior isld)."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    from rsoxr_harness import escan as X
+    from rsoxr_harness.__main__ import main
+    p = synthetic()
+    if not p.has_fits("Model1"):
+        _m1(p)
+        assert main(["run", "fit", "-p", p.path, "--models", "Model1"] + _TINY) == 0
+    scan = _write_escan(p)
+    base = dict(model="Model1", scans=[scan], angle=False, fix_offset=True, max_nfev=15, sigma_data=0.1)
+    _raises(ValueError, X.EscanSpec, name="bad", kk=[{"layer": "Film", "formula": "C8H8", "density": 1.05,
+                                                       "density_bounds": [1.5, 0.5]}], **base)
+    p.add_escan(name="rfree", kk=[{"layer": "Film", "formula": "C8H8", "density": 1.05,
+                                   "density_bounds": [0.6, 1.6]}], **base)
+    p.add_escan(name="rfix", kk=[{"layer": "Film", "formula": "C8H8", "density": 1.3}], **base)
+    q = lambda *_: None
+    A = X.Problem(p, p.get_escan("rfree"), log=q, workers=2)
+    B = X.Problem(p, p.get_escan("rfix"), log=q, workers=2)
+    pa, lba, uba = A.seed_vector()
+    pb, _, _ = B.seed_vector()
+    assert ("rho", "Film") in A.idx and ("rho", "Film") not in B.idx and A.NP == B.NP + 1
+    assert lba[A.idx[("rho", "Film")]] == 0.6 and uba[A.idx[("rho", "Film")]] == 1.6
+    assert np.isclose(pa[A.idx[("rho", "Film")]], 1.05)
+    xi = pa[A.idx[("x", "Film")]]
+    pb[B.idx[("x", "Film")]] = xi
+    pa[A.idx[("rho", "Film")]] = 1.3
+    sa, ia, _, _ = A.paths(pa)["Film"]
+    sb, ib, _, _ = B.paths(pb)["Film"]
+    assert np.abs(np.asarray(sa) - np.asarray(sb)).max() < 5e-8, np.abs(np.asarray(sa) - np.asarray(sb)).max()
+    assert np.abs(np.asarray(ia) - np.asarray(ib)).max() < 5e-8
+    # the real-part level actually moves with ρ (otherwise the parameter would be useless)
+    pa2 = pa.copy()
+    pa2[A.idx[("rho", "Film")]] = 1.0
+    assert np.abs(np.asarray(A.paths(pa2)["Film"][0]) - np.asarray(sa)).max() > 0.1
+    s = X.run(p, "rfree", start="model", workers=2, log=q)
+    rho = s["params"]["density:Film"]
+    assert 0.6 <= rho <= 1.6 and np.isfinite(s["cost"]), (rho, s["cost"])
+    assert "density:Film" not in X.run(p, "rfix", start="model", workers=2, log=q)["params"]
+
+
 def test_optics_tables_fast_match_per_table():
     """dh/dmu/dw tables from the response matrix (M·d, no kkcalc transforms) equal the per-table kkcalc path."""
     try:

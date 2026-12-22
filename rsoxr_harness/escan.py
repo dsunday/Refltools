@@ -126,6 +126,11 @@ class EscanSpec:
             if not {"layer", "formula", "density"} <= set(k):
                 raise ValueError(f"kk entry {k}: need layer, formula, density")
             k["density"] = float(k["density"])
+            if k.get("density_bounds") is not None:
+                lo_, hi_ = (float(v) for v in k["density_bounds"])
+                if not lo_ < hi_:
+                    raise ValueError(f"kk entry {k['layer']}: density_bounds needs lo < hi, got ({lo_}, {hi_})")
+                k["density_bounds"] = [lo_, hi_]
         if not self.kk:
             raise ValueError("escan spec needs at least one KK layer")
         self.flat = [dict(f) for f in self.flat]
@@ -633,6 +638,17 @@ class Problem:
             x_seed = np.interp(E, seed_E, s_isld)
             resp, rpath = kk_response(cache, E, x_seed, k["formula"], k["density"], window, workers, log)
             self.kk[name] = dict(resp, path=rpath, seed_E=seed_E, seed_sld=s_sld, seed_isld=s_isld)
+            if k.get("density_bounds"):
+                # density as a fit parameter: sld = ρ·a + M x_int, isld ends = ρ·ai_ends (smooth in ρ, so no outer scan)
+                from .kkresponse import load_offsets
+                off = load_offsets(cache, E, k["formula"])
+                if off is None:
+                    raise ValueError(f"layer '{name}': density_bounds needs the kkcalc fork's response matrix "
+                                     f"(not available: stock kkcalc, or REFLTOOLS_KK_RESPONSE=legacy)")
+                lo_, hi_ = k["density_bounds"]
+                if not lo_ <= k["density"] <= hi_:
+                    raise ValueError(f"layer '{name}': start density {k['density']} outside density_bounds {k['density_bounds']}")
+                self.kk[name].update(a=off[0], ai_ends=off[1], rho0=k["density"], rho_bounds=(lo_, hi_))
 
         # ---- isld basis per KK layer
         self.basis = {}
@@ -701,6 +717,8 @@ class Problem:
             m = self.basis[name]["npar"]
             idx[("x", name)] = slice(k, k + m); k += m
             idx[("c", name)] = k; k += 1
+            if "rho_bounds" in self.kk[name]:
+                idx[("rho", name)] = k; k += 1
         for j, f in enumerate(self.spec.scan_scales or []):
             if f:
                 idx[("es", j)] = k; k += 1
@@ -822,6 +840,10 @@ class Problem:
             k, b = self.kk[name], self.basis[name]
             v = p[self.idx[("x", name)]]
             x0 = jnp.asarray(k["x0"])
+            free_rho = ("rho", name) in self.idx
+            if free_rho:                                     # end nodes follow the density: tabulated isld ∝ ρ
+                rho = p[self.idx[("rho", name)]]
+                x0 = x0.at[0].set(rho * k["ai_ends"][0]).at[-1].set(rho * k["ai_ends"][-1])
             if b["kind"] == "bspline":
                 cv = jnp.concatenate([x0[:1], v, x0[-1:]])
                 x = self.Bj[name] @ cv
@@ -832,8 +854,13 @@ class Problem:
             else:
                 x = x0.at[1:-1].set(v)
                 cv = x
-            s = jnp.asarray(k["s0"]) + self.Mj[name] @ (x - x0) + (0.0 if self.spec.fix_offset else p[self.idx[("c", name)]])
-            i = jnp.asarray(k["i0"]) + self.Nj[name] @ (x - x0)
+            off = 0.0 if self.spec.fix_offset else p[self.idx[("c", name)]]
+            if free_rho:                                     # sld = ρ·a + M x  (M has zero end columns)
+                s = rho * jnp.asarray(k["a"]) + self.Mj[name] @ x + off
+                i = x
+            else:
+                s = jnp.asarray(k["s0"]) + self.Mj[name] @ (x - x0) + off
+                i = jnp.asarray(k["i0"]) + self.Nj[name] @ (x - x0)
             out[name] = (s, i, x, cv)
         return out
 
@@ -981,9 +1008,17 @@ class Problem:
             inside = (E >= max(Eo[0], E[self.data_idx[0]])) & (E <= min(Eo[-1], E[self.data_idx[-1]]))
             c = float(np.mean(np.interp(E[inside], Eo, so) - sl[inside])) if inside.any() else 0.0
             p[sc], lb[sc], ub[sc] = c, -10.0, 10.0
+            if ("rho", name) in self.idx:
+                ir = self.idx[("rho", name)]
+                p[ir], (lb[ir], ub[ir]) = k["rho0"], k["rho_bounds"]
+                pv = prev.get("params") if prev is not None else None
+                if pv is not None and f"density:{name}" in pv:
+                    p[ir] = float(np.clip(pv[f"density:{name}"], *k["rho_bounds"]))
             if self.spec.fix_offset:
                 p[sc], lb[sc], ub[sc] = 0.0, -1e-6, 1e-6
             if name in self.spec.freeze:
+                if ("rho", name) in self.idx:
+                    lb[ir], ub[ir] = p[ir] - 1e-6, p[ir] + 1e-6
                 lb[sc], ub[sc] = p[sc] - 1e-6, p[sc] + 1e-6
                 lb[sx], ub[sx] = p[sx] - 1e-6, p[sx] + 1e-6
         prevp = prev.get("params") if prev is not None else None
@@ -1023,6 +1058,8 @@ class Problem:
             d["scale"] = float(p[self.idx["scale"]])
         for name in self.kk_layers:
             d[f"offset:{name}"] = float(p[self.idx[("c", name)]])
+            if ("rho", name) in self.idx:
+                d[f"density:{name}"] = float(p[self.idx[("rho", name)]])
         for j, f in enumerate(self.spec.scan_scales or []):
             if f:
                 d[f"escale:{j}"] = float(p[self.idx[("es", j)]])
@@ -1186,8 +1223,12 @@ def run(project, name, start="last", max_nfev=None, workers=8, log=print, simula
 def fit_density(project, name, lo, hi, layer=None, xatol=0.01, workers=8, log=print):
     """Fit the KK-layer density (outer 1-D search) with the full escan fit at each density.
 
+    NOTE: with the kkcalc fork the density can instead be a parameter of the single fit
+    (kk entry "density_bounds" / `--kk LAYER:FORMULA:RHO:LO:HI`; sld = ρ·a + M x_int is smooth in ρ):
+    one fit instead of one per density, from a start within ~±0.1 g/cm³ of the optimum (a far start can
+    trap the other parameters in a poor basin; this scan is the global stage then).
     The density only enters through the formula tails and the KK response matrix (kkcalc), which
-    is not differentiable, so it is scanned outside the JAX fit: scipy bounded Brent on the final
+    is not differentiable there, so it is scanned outside the JAX fit: scipy bounded Brent on the final
     cost over [lo, hi] g/cm³, each point a complete `run` from the model start.  Use with
     spec.fix_offset = True so the density, not a constant sld offset, sets the real-part level.
     Evaluations are written to escan/<name>/density_scan.csv; the spec `name` is left at the best

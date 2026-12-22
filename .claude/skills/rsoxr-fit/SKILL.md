@@ -482,6 +482,14 @@ status in `Reflectivity/Brewer/Nov2025/TODO.md` section G. Code: `Refltools/nexa
      `escan/NAME/density_scan.csv`, rough σ(ρ), re-runs the spec at the best density). Each point starts from the model, so
      the cost curve can be jagged (local minima: Brewer2's first search gave 1.325/cost 633, the true minimum was 1.301/cost 517) —
      start each density from the *refined* peak model (not the original wide start) and use `--density-tol 0.002` over a narrow range.
+   - **Density inside the fit (kkcalc fork, 2026-12-22).** `--kk LAYER:FORMULA:RHO:LO:HI` (spec: `kk` entry `density_bounds`) makes ρ a
+     parameter of the ONE fit — sld = ρ·a + M x_int and the end nodes ∝ ρ are smooth in ρ — so no outer scan (one ~15 s fit instead of a
+     full fit per density). IMEC Sn12 carbon: starts 1.95–2.05 all converge to ρ 2.0258 / cost 1082.03 (Brent: 2.0227 / 1082.1); a start
+     at 2.10 stopped at cost 1089, a start at 2.20 fell into a poor basin (cost 4680, the fixed-ρ cost there is ~4800). So start within
+     ~±0.1 g/cm³ of the optimum; `--fit-density` remains the global stage for a wide range. Not available with stock kkcalc or
+     `REFLTOOLS_KK_RESPONSE=legacy` (clear error). Fitted value: `params["density:<layer>"]`.
+   - **KK response speed.** The KK map is built from one grid-only response matrix (cached `kkgrid_*.npz`) plus per-formula offsets
+     (`kkoff_*.npz`, 4 kkcalc transforms once); any further density is a scalar multiply (0.02 s vs ~700 transforms per density).
    - Check the refined peaks before accepting: remove peaks that sit within ~0.1 eV of a neighbour (a refit without p3 cost only +2 to +8
      in cost and 3 fewer parameters), and floor FWHM at the escan point spacing (~0.3 eV) — a 0.14 eV peak is fitting single points.
    - The reported σ(ρ) is statistical with the formula, geometry, shift and peak set fixed; **density and stoichiometry are

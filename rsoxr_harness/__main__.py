@@ -492,8 +492,13 @@ def cmd_escan(a):
             raise SystemExit("escan add needs --model, --scans and --kk LAYER:FORMULA:DENSITY")
         kk = []
         for s in a.kk:
-            layer, formula, rho = s.split(":")
+            parts = s.split(":")
+            if len(parts) not in (3, 5):
+                raise SystemExit(f"--kk {s!r}: need LAYER:FORMULA:DENSITY or LAYER:FORMULA:DENSITY:LO:HI")
+            layer, formula, rho = parts[:3]
             kk.append({"layer": layer, "formula": formula, "density": float(rho)})
+            if len(parts) == 5:                      # density fitted inside the one fit (kkcalc fork response)
+                kk[-1]["density_bounds"] = [float(parts[3]), float(parts[4])]
         flat = []
         for s in a.flat or []:
             layer, below, sig = s.split(":")
@@ -954,7 +959,7 @@ def main(argv=None):
     s.add_argument("--model", help="add: harness model giving layers/materials/bounds")
     s.add_argument("--seed-model", help="add: fitted model to seed from (default: --model)")
     s.add_argument("--scans", nargs="+", help="add: reduced energy-scan files (θ from header)")
-    s.add_argument("--kk", nargs="+", metavar="LAYER:FORMULA:DENSITY", help="add: KK-linked layers")
+    s.add_argument("--kk", nargs="+", metavar="LAYER:FORMULA:DENSITY", help="add: KK-linked layers; LAYER:FORMULA:DENSITY:LO:HI also fits the density in LO–HI inside the single fit (start = DENSITY)")
     s.add_argument("--window", nargs=2, type=float, metavar=("LO", "HI"),
                    help="add: KK merge window, eV (default data −20 / +30 eV)")
     s.add_argument("--outer-step", type=float, default=2.0)
