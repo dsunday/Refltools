@@ -1092,6 +1092,9 @@ def _chunked_jacfwd(f, n, chunk=None):
     return jac
 
 
+LM_MIN_PARAMS = 200   # free-parameter count above which the on-device LM is the default escan solver
+
+
 def run(project, name, start="last", max_nfev=None, workers=8, log=print, simulate=False):
     """Fit one escan spec; writes escan/<name>/ and returns a summary dict.
     start: 'last' (previous result if any, else seed model) | 'model' | path to result.npz
@@ -1111,9 +1114,10 @@ def run(project, name, start="last", max_nfev=None, workers=8, log=print, simula
         prev = _load_result(start)
     pr = Problem(project, spec, log=log, workers=workers, start=prev)
     p0, lb, ub = pr.seed_vector()
-    res_j = jax.jit(pr.residual)
+    from .lm import hoisted
+    res_j = jax.jit(pr.residual)                  # trf solver only (lazy: compiled on first call)
     jac_j = jax.jit(_chunked_jacfwd(pr.residual, pr.NP))
-    r0 = np.asarray(res_j(jnp.asarray(p0)))
+    r0 = np.asarray(hoisted(pr.residual, jnp.asarray(p0)))
     n_data = sum(s[0].size for s in pr.scans) + (int(pr.FITa.sum()) if pr.angle else 0)
     log(f"[escan] {name}: {pr.NP} parameters, {n_data} data points, KK grid {pr.E.size} nodes "
         f"({pr.E[0]:g}–{pr.E[-1]:g} eV); start cost {0.5 * np.sum(r0 ** 2):.1f} "
@@ -1135,16 +1139,35 @@ def run(project, name, start="last", max_nfev=None, workers=8, log=print, simula
             v = base.copy()
             v[fr] = x
             return v
-        r = least_squares(lambda x: np.asarray(res_j(jnp.asarray(_full(x)))), p0[fr],
-                          jac=lambda x: np.asarray(jac_j(jnp.asarray(_full(x))))[:, fr], bounds=(lb[fr], ub[fr]),
-                          method="trf", x_scale="jac", max_nfev=max_nfev or spec.max_nfev)
-        r.x = _full(r.x)
+        nfev_max = int(max_nfev or spec.max_nfev)
+        # solver: "auto" (default) = on-device LM for big problems (>= LM_MIN_PARAMS free parameters, ~4x faster than
+        # scipy trf at ~1000 params), scipy trf for small ones (fewer evaluations, no compile); "lm" / "trf" force one
+        _sol = os.environ.get("REFLTOOLS_ESCAN_SOLVER", "auto").lower()
+        if _sol == "auto":
+            _sol = "lm" if len(fr) >= LM_MIN_PARAMS else "trf"
+        if _sol == "trf":
+            # scipy trust-region-reflective: dense Jacobian copied to the host and factored there every iteration
+            r = least_squares(lambda x: np.asarray(res_j(jnp.asarray(_full(x)))), p0[fr],
+                              jac=lambda x: np.asarray(jac_j(jnp.asarray(_full(x))))[:, fr], bounds=(lb[fr], ub[fr]),
+                              method="trf", x_scale="jac", max_nfev=nfev_max)
+            r.x = _full(r.x)
+        else:
+            # on-device bounded Levenberg–Marquardt (rsoxr_harness.lm): the whole fit is one jitted while_loop
+            from types import SimpleNamespace
+            from .lm import lm_fit
+            free = np.ones(pr.NP, bool)
+            free[pinned] = False
+            x_, cost_, nfev_, status_, njev_, jinfo = lm_fit(pr.residual, p0, lb, ub, free, nfev_max, jac_chunk=JAC_CHUNK)
+            log(f"[escan] {name}: on-device LM ({jinfo['mode']} steps; Jacobian "
+                + (f"sparse, {jinfo['colors']} colours for {pr.NP} parameters" if jinfo["sparse"] else "dense") + ")")
+            r = SimpleNamespace(x=x_, cost=cost_, nfev=nfev_, status=status_, njev=njev_)
     p = r.x
-    Ra, Re, P = pr.forward(jnp.asarray(p))
+    Ra, Re, P = hoisted(pr.forward, jnp.asarray(p))
     Re = [np.asarray(x) for x in Re]
     lre = [np.log(R) - np.asarray(l) for R, l in zip(Re, pr.lnRe)]
     cost_e = [float(0.5 * np.sum((w * l / spec.sigma_data) ** 2)) for w, l in zip(pr.w_scan, lre)]
     summ = {"name": name, "model": spec.model, "cost": float(r.cost), "nfev": int(r.nfev),
+            "njev": (int(r.njev) if getattr(r, "njev", None) is not None else None),
             "status": int(r.status), "converged": bool(r.status > 0), "simulated": bool(simulate), "cost_escan": cost_e,
             "escan_pts_gt5pct": [int((np.abs(l) > np.log(1.05)).sum()) for l in lre],
             "escan_theta": pr.theta, "params": pr.param_dict(p), "dq": pr.dq,

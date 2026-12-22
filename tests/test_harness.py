@@ -1822,6 +1822,43 @@ def _optics_recipe(name="O1", shared=True, mix=None, peaks=True, scale=(0.7, 1.3
                                     scale_bounds=(0.5, 2.0)))
 
 
+def test_lm_bounded_least_squares():
+    """On-device bounded LM: agrees with scipy trf (free fit and an active bound), pinned parameters stay put, vmaps over
+    starts, and lm_fit / hoisted give the same result with the problem arrays passed as arguments."""
+    import jax
+    import jax.numpy as jnp
+    from scipy.optimize import least_squares
+    from rsoxr_harness.lm import make_lm, lm_fit, hoisted
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(0)
+    tt = np.linspace(0, 4, 60)
+    yy = 2.0 * np.exp(-0.7 * tt) + 1.0 * np.exp(-3.0 * tt) + 0.01 * rng.standard_normal(tt.size)
+    tj, yj = jnp.asarray(tt), jnp.asarray(yy)
+    res = lambda q: q[0] * jnp.exp(-q[1] * tj) + q[2] * jnp.exp(-q[3] * tj) - yj
+    jac = jax.jacfwd(res)
+    solve = jax.jit(make_lm(res, jac))
+    lb, ub = jnp.zeros(4), jnp.array([5.0, 5.0, 5.0, 10.0])
+    x0 = jnp.array([1.0, 1.0, 2.0, 1.5])
+    allfree = jnp.ones(4, bool)
+    for ub_ in (ub, jnp.array([1.5, 5.0, 5.0, 10.0])):                     # free optimum, then p0 pinned on its bound
+        x, cost, nfev, status, njev = solve(x0, lb, ub_, allfree, 300)
+        r = least_squares(lambda q: np.asarray(res(jnp.asarray(q))), np.asarray(x0), jac=lambda q: np.asarray(jac(jnp.asarray(q))),
+                          bounds=(np.zeros(4), np.asarray(ub_)), x_scale="jac", method="trf")
+        assert status > 0 and np.isclose(float(cost), r.cost, rtol=1e-6), (float(cost), r.cost, int(status))
+        assert np.allclose(np.asarray(x), r.x, atol=1e-4)
+    assert np.isclose(float(solve(x0, lb, jnp.array([1.5, 5.0, 5.0, 10.0]), allfree, 300)[0][0]), 1.5)
+    xp = solve(x0, lb, ub, jnp.array([True, True, True, False]), 300)[0]
+    assert float(xp[3]) == 1.5                                              # pinned parameter did not move
+    starts = jnp.array([[1.0, 1.0, 2.0, 1.5], [3.0, 0.2, 0.5, 6.0], [0.5, 2.0, 0.5, 0.5]])
+    cs = jax.jit(jax.vmap(lambda s0: solve(s0, lb, ub, allfree, 300)))(starts)[1]
+    assert np.allclose(np.asarray(cs), float(cs[0]), rtol=1e-6)             # every start reaches the same minimum
+    # arrays closed over by the residual are hoisted into arguments; same answer
+    xh, ch, nh, sh, _, _ = lm_fit(res, np.asarray(x0), np.asarray(lb), np.asarray(ub), np.ones(4, bool), 300)
+    assert sh > 0 and np.isclose(ch, float(solve(x0, lb, ub, allfree, 300)[1]), rtol=1e-8)
+    out = hoisted(lambda q: {"r": res(q), "s": jnp.sum(q)}, x0)
+    assert np.allclose(np.asarray(out["r"]), np.asarray(res(x0))) and np.isclose(float(out["s"]), 5.5)
+
+
 def test_escan_density_as_fit_parameter():
     """density_bounds on a KK layer: ρ is a smooth parameter of the one fit (sld = ρ·a + M x_int, isld ends = ρ·ai).
     A free-density Problem evaluated at ρ' equals a Problem built at fixed ρ' (same interior isld)."""

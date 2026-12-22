@@ -488,6 +488,11 @@ status in `Reflectivity/Brewer/Nov2025/TODO.md` section G. Code: `Refltools/nexa
      at 2.10 stopped at cost 1089, a start at 2.20 fell into a poor basin (cost 4680, the fixed-ρ cost there is ~4800). So start within
      ~±0.1 g/cm³ of the optimum; `--fit-density` remains the global stage for a wide range. Not available with stock kkcalc or
      `REFLTOOLS_KK_RESPONSE=legacy` (clear error). Fitted value: `params["density:<layer>"]`.
+   - **Escan solver (2026-12-22).** `REFLTOOLS_ESCAN_SOLVER=auto|lm|trf` (default auto): on-device bounded Levenberg–Marquardt
+     (`rsoxr_harness/lm.py`, one jitted `while_loop`) when ≥ 200 free parameters (`escan.LM_MIN_PARAMS`), else scipy trf. 1096-param
+     two-layer "nodes" fit: LM 56 s vs trf 216 s, same cost (8715.043). Small fits: trf is faster (IMEC 42 params: 3.5 s vs 5.8 s warm,
+     LM ends 0.02 % higher) — LM needs more, cheaper evaluations. The jitted solve is cached on disk (`~/.cache/rsoxr_jax`,
+     `REFLTOOLS_JAX_CACHE=<dir>` or `0` = off), so a second process/density skips the ~30 s compile.
    - **KK response speed.** The KK map is built from one grid-only response matrix (cached `kkgrid_*.npz`) plus per-formula offsets
      (`kkoff_*.npz`, 4 kkcalc transforms once); any further density is a scalar multiply (0.02 s vs ~700 transforms per density).
    - Check the refined peaks before accepting: remove peaks that sit within ~0.1 eV of a neighbour (a refit without p3 cost only +2 to +8
