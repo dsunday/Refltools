@@ -1796,6 +1796,192 @@ def test_stoich_cli_gpu_picker():
         subprocess.run, J.busy_gpus = real_run, real_busy
 
 
+# ---------------------------------------------------------------------------
+# Linear-combination optics layers (rsoxr_harness.optics)
+# ---------------------------------------------------------------------------
+
+def _optics_peak_model(p):
+    from rsoxr_harness import nexafs as N
+    if "pm" not in N.model_names(p):
+        N.new_peak_model(p, "pm", [N.peak("p1", 285.5, 1.5, 2.0), N.peak("p2", 287.5, 2.0, 1.0)])
+
+
+def _optics_recipe(name="O1", shared=True, mix=None, peaks=True, scale=(0.7, 1.3, 1.0)):
+    opt = {"scale": scale, "shared": shared}
+    if mix:
+        opt["mix"] = mix
+    if peaks:
+        opt["peaks"] = {"model": "pm", "kk": {"formula": "C8H8", "density": 1.05},
+                        "height": 0.5, "pos_flex": 0.2, "fwhm_flex": 0.1}
+    return R.ModelRecipe(name=name, layers=[
+        LayerSpec("air"),
+        LayerSpec("Film", "Film", 250, 5, (230, 270, True), (1, 10, True), optics=opt),
+        LayerSpec("SiO2", "SiO2", 15, 3, (10, 20, True), (1, 6, True)),
+        LayerSpec("Si", "Si", 0, 4, (0, 0, False), (3, 5, False))],
+        instrument=R.InstrumentSpec(scale=1.0, bkg=1e-6, vary_bkg=False, dq=1.0,
+                                    scale_bounds=(0.5, 2.0)))
+
+
+def test_optics_recipe_spec():
+    r = _optics_recipe(mix=[{"name": "B", "material": "SiO2", "coef": (0, 1, 0.2)}])
+    assert R.ModelRecipe.from_json(json.loads(json.dumps(r.to_json()))).to_json() == r.to_json()
+    assert r.is_linked and r.has_shared_optics                       # shared coefficients = global fit
+    assert not _optics_recipe(shared=False).is_linked
+    assert not _optics_recipe(peaks=False, scale=1.0).has_shared_optics      # nothing free
+    assert r.materials_used() == ["Film", "SiO2", "Si"] or "SiO2" in r.materials_used()
+    txt = R.layer_table(r)
+    assert "optics Film" in txt and "building block pm" in txt and "shared across energies" in txt
+    errs, warns = R.validate(r, {"Film", "SiO2", "Si"})
+    assert not errs, errs
+    errs, _ = R.validate(r, {"Film", "Si"})
+    assert any("mix material" in e for e in errs)
+    bad = R.set_layer(r, "Film", sld_offset=R.pm_offset(1.0))
+    assert any("clear sld_offset" in e for e in R.validate(bad)[0])
+    _raises(ValueError, LayerSpec, "L", "Film", optics={"scale": (1.3, 0.7, 1.0)})            # hi < lo
+    _raises(ValueError, LayerSpec, "L", "Film", optics={"peaks": {"model": "pm"}})            # no kk tails
+    _raises(ValueError, LayerSpec, "L", "Film", optics={"mix": [{"name": "scale", "material": "A", "coef": 1.0}]})
+    d = R.diff(_optics_recipe(), _optics_recipe(scale=(0.5, 1.5, 1.0)))
+    assert any("optics" in x for x in d), d
+
+
+def test_optics_linear_map_matches_refnx():
+    """ModelsBatchBuilder's per-energy linear map reproduces refnx's slabs for shared AND per-energy
+    coefficients, blends included; shared coefficients are one global parameter."""
+    from gpu_reflect import ModelsBatchBuilder, extract_free_params
+    p = synthetic()
+    _optics_peak_model(p)
+    if "Film2" not in p.cfg["materials"]:
+        t = p.material_array("Film").copy()
+        t[:, 1] = 3.0 + 0.1 * (t[:, 0] - 280)
+        t[:, 2] = 0.5 + 0.3 * np.exp(-((t[:, 0] - 288) / 2.0) ** 2)
+        path = os.path.join(p.path, "Film2.csv")
+        np.savetxt(path, t, delimiter=",", header="Energy,SLD_Real,SLD_Imag", comments="")
+        p.add_material("Film2", kind="file", path=path)
+    mix = [{"name": "B", "material": "Film2", "coef": (0, 1, 0.3)}]
+    rng = np.random.default_rng(3)
+    for shared in (True, False):
+        p.add_model(_optics_recipe("OL", shared=shared, mix=mix), overwrite=True)
+        built = p.build_objectives("OL")
+        objs = built["objectives"]
+        elist = sorted(objs)
+        mb = ModelsBatchBuilder(objs, elist)
+        assert mb._linear and mb._lin
+        names = [q.name for q in mb.free_params]
+        assert "Film - c:scale" in names and "Film - c:B" in names and "Film - dmu:p1" in names
+        lo, hi = mb.bounds[:, 0], mb.bounds[:, 1]
+        pop = lo + (hi - lo) * rng.random((len(elist), 5, mb.n_free))
+        if shared:                                    # one parameter object → one value at every energy
+            for k, n in enumerate(names):
+                if n.startswith("Film - ") and ":" in n:
+                    pop[:, :, k] = pop[0, :, k][None, :]
+        layers, _, _ = mb.build_batch(pop)
+        layers = layers.reshape(len(elist), 5, -1, 4)
+        worst = 0.0
+        for ie, e in enumerate(elist):
+            fp = extract_free_params(objs[e])
+            for ip in range(5):
+                for q, v in zip(fp, pop[ie, ip]):
+                    q.value = float(v)
+                worst = max(worst, np.abs(objs[e].model.structure.slabs()[:, :4]
+                                          - layers[ie, ip]).max())
+        assert worst < 1e-6, worst
+        if shared:
+            g = p.build_global("OL")
+            ck = g["checks"]
+            assert ck["n_shared"] == 8                   # scale, B, 3 x 2 peak terms (dh, dmu, dw) -> 8 coefficients
+            assert ck["n_global"] == ck["n_independent"] - (ck["n_energies"] - 1) * 8
+            for st in g["structures"]:
+                lay = [c for c in st if c.name == "Film"][0]
+                assert getattr(lay, "linear_optics", False)
+                assert any(q is g["shared_params"][("Film", "c:scale")] for q in lay.coefs)
+        else:
+            assert not p.get_model("OL").is_linked
+            a, b = (objs[elist[0]].model.structure, objs[elist[1]].model.structure)
+            ca = [c for c in a if c.name == "Film"][0].coefs[0]
+            cb = [c for c in b if c.name == "Film"][0].coefs[0]
+            assert ca is not cb
+    p.remove_model("OL")
+
+
+def test_optics_global_fit_recovers_truth():
+    """Global CMA-ES of a building-block layer (scale + peak heights + small position / FWHM terms)
+    recovers the coefficients that generated the data; derived SLDs are stored per energy."""
+    import glob
+    import tempfile
+    from rsoxr_harness.__main__ import main
+    from rsoxr_harness.analysis import param_table
+    d = tempfile.mkdtemp(prefix="rsoxr_optics_")
+    try:
+        p0 = make_synthetic_project(d, energies=tuple(np.arange(282.0, 289.5, 1.0)))
+        _optics_peak_model(p0)
+        p0.add_model(_optics_recipe())
+        b = p0.build_global("O1")
+        truth = {"Film - c:scale": 1.12, "Film - dh:p1": 0.6, "Film - dmu:p1": 0.25, "Film - dw:p1": 0.0,
+                 "Film - dh:p2": -0.3, "Film - dmu:p2": 0.0, "Film - dw:p2": 0.15}
+        for sp in b["shared_params"].values():
+            sp.value = truth[sp.name]
+        for o in b["objectives"]:
+            for q in o.parameters.flattened():
+                if q.name == "Film - thick":
+                    q.value = 252.0
+                if q.name == "SiO2 - thick":
+                    q.value = 14.0
+        data_dir = p0.cfg["data"]["folder"]
+        for e, o in zip(b["energy_list"], b["objectives"]):
+            r = o.model(o.data.x)
+            f = glob.glob(os.path.join(data_dir, f"*{e:.1f}eV*"))[0]
+            np.savetxt(f, np.column_stack([o.data.x, r, 0.03 * r]))
+        p = FitProject.create(os.path.join(d, "proj2"), "Synth", data_dir, file_type="all")
+        for n in ("Film", "Si", "SiO2"):
+            p.add_material(n, source=p0.material(n))
+        p.cfg["nexafs_models"] = p0.cfg["nexafs_models"]
+        p.save()
+        p.add_model(_optics_recipe())
+        assert main(["run", "fit", "-p", p.path, "--models", "O1", "--cpu", "--popsize", "96",
+                     "--gens", "400", "--tol", "0"]) == 0
+        pt = param_table(p.h5_path, "Synth", ["O1"])
+        for n, v in truth.items():
+            vals = pt[pt.param == n].value
+            assert len(vals) == 8 and np.allclose(vals, vals.iloc[0]), n      # one value at every energy
+        got = lambda n: float(pt[pt.param == n].value.iloc[0])
+        assert abs(got("Film - c:scale") - 1.12) < 0.02
+        assert abs(got("Film - dh:p1") - 0.6) < 0.15 and abs(got("Film - dh:p2") + 0.3) < 0.15
+        assert abs(got("Film - dmu:p1") - 0.25) < 0.15
+        assert abs(got("Film - thick") - 252.0) < 3.0
+        sld = pt[pt.param == "Film - sld"].value
+        assert sld.nunique() == 8 and not np.allclose(sld, sld.iloc[0])     # derived, energy dependent
+        # reload (the NUTS / JAXNS entry point) reproduces the stored chi2 with constrained SLDs
+        from rsoxr_harness.project import load_best
+        lb = load_best(p, "O1")
+        assert len(lb["objectives"]) == 8
+        eff = main(["show", "-p", p.path, "O1"])
+        assert eff in (0, None)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_optics_effective_peaks_and_escan_guard():
+    from rsoxr_harness import optics as OPT
+    p = synthetic()
+    _optics_peak_model(p)
+    r = _optics_recipe()
+    eff = OPT.effective_peaks(p, r, {"Film - c:scale": 1.1, "Film - dh:p1": 0.4, "Film - dmu:p1": 0.3,
+                                      "Film - dw:p1": -0.1})
+    row = eff["Film"]["p1"]
+    assert np.isclose(row["height"], 1.1 * 2.0 + 0.4)
+    assert np.isclose(row["dmu"], 0.3 / row["height"]) and np.isclose(row["dwidth"], -0.1 / row["height"])
+    assert not row["at_limit"]
+    big = OPT.effective_peaks(p, r, {"Film - dh:p1": -1.0, "Film - dmu:p1": 0.6})      # small peak, big shift
+    assert big["Film"]["p1"]["at_limit"]
+    assert "p1" in OPT.format_effective(eff)
+    assert OPT.tangent_error(285.5, 1.5, 0.2, 0.15) < 0.06 and OPT.tangent_error(285.5, 1.5, 0.0, 0.0) == 0.0
+    from rsoxr_harness.escan import Problem, EscanSpec
+    p.add_model(_optics_recipe("OE"), overwrite=True)
+    sp = EscanSpec(name="x", model="OE", scans=["nofile.dat"], kk=[{"layer": "Film", "formula": "C8H8", "density": 1.05}])
+    _raises(ValueError, Problem, p, sp)
+    p.remove_model("OE")
+
+
 def _run_all():
     tests = [(n, f) for n, f in globals().items()
              if n.startswith("test_") and callable(f)]

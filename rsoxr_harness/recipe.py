@@ -60,6 +60,95 @@ _BOUND_FIELDS = ("thickness_bounds", "roughness_bounds",
                  "sld_real_bounds", "sld_imag_bounds")
 
 
+def _coef_spec(x, what):
+    """Coefficient spec → float (fixed) | [lo, hi, start, vary]."""
+    if x is None:
+        return None
+    if isinstance(x, dict):
+        x = [x["lo"], x["hi"], x["start"], x.get("vary", True)]
+    if isinstance(x, (int, float)):
+        return float(x)
+    x = list(x)
+    if len(x) not in (3, 4):
+        raise ValueError(f"optics {what}: coefficient is a number or (lo, hi, start[, vary])")
+    lo, hi, start = (float(v) for v in x[:3])
+    vary = bool(x[3]) if len(x) == 4 else True
+    if vary and not hi > lo:
+        raise ValueError(f"optics {what}: needs hi > lo, got ({lo}, {hi})")
+    if vary and not lo <= start <= hi:
+        raise ValueError(f"optics {what}: start {start} outside [{lo}, {hi}]")
+    return [lo, hi, start, vary]
+
+
+def normalize_optics(o):
+    """
+    LayerSpec.optics → canonical dict (or None).  SLD(E) of the layer is
+    Σ coef_j · T_j(E) (rsoxr_harness.optics):
+
+      shared   True (default): every coefficient is ONE parameter for all energies
+               (the model is fitted as one global objective); False: per energy
+      scale    coefficient of the layer's own material table (density / amplitude
+               scale); None = fixed 1 (the reference table as is)
+      mix      [{"name", "material", "coef"}]  further tables (blend components)
+      peaks    NEXAFS building-block deviations on top of the reference table:
+               {"model" | "fit": stored peak model / nexafs fit name,
+                "shift": eV added to the model's energy axis (E_model = E + shift),
+                "kk": {"formula", "density"}  (tails for the KK transform),
+                "which": [peak names] | None (= all),
+                "height": ± fraction of each peak's height (float | {peak: frac}) → coefficient dh:<peak>,
+                "pos_flex": ± eV of peak position  (float | {peak: eV})  → dmu:<peak>,
+                "fwhm_flex": ± fraction of FWHM (float | {peak: frac})   → dw:<peak>,
+                "window": [lo, hi] | None, "step": fine-grid step (eV, default 0.1)}
+    coefficient = number (fixed) | (lo, hi, start[, vary]).
+    """
+    if not o:
+        return None
+    o = dict(o)
+    bad = set(o) - {"shared", "scale", "mix", "peaks"}
+    if bad:
+        raise ValueError(f"unknown optics key(s) {sorted(bad)}")
+    out = {"shared": bool(o.get("shared", True)),
+           "scale": _coef_spec(o.get("scale"), "scale")}
+    mix = []
+    for m in o.get("mix") or []:
+        if not {"name", "material", "coef"} <= set(m):
+            raise ValueError(f"optics mix entry {m}: need name, material, coef")
+        mix.append({"name": str(m["name"]), "material": str(m["material"]),
+                    "coef": _coef_spec(m["coef"], f"mix {m['name']}")})
+    names = [m["name"] for m in mix]
+    if len(set(names)) != len(names) or "scale" in names:
+        raise ValueError(f"optics mix names must be unique and not 'scale': {names}")
+    out["mix"] = mix
+    pk = o.get("peaks")
+    if pk:
+        pk = dict(pk)
+        bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
+                         "fwhm_flex", "window", "step"}
+        if bad:
+            raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
+        if ("model" in pk) == ("fit" in pk):
+            raise ValueError("optics.peaks needs exactly one of model= / fit=")
+        kk = pk.get("kk") or {}
+        if not {"formula", "density"} <= set(kk):
+            raise ValueError("optics.peaks needs kk={'formula': ..., 'density': ...} "
+                             "(tails of the KK transform)")
+        pk["kk"] = {"formula": str(kk["formula"]), "density": float(kk["density"])}
+        pk["shift"] = float(pk.get("shift", 0.0))
+        pk["step"] = float(pk.get("step", 0.1))
+        pk["which"] = list(pk["which"]) if pk.get("which") else None
+        for k in ("height", "pos_flex", "fwhm_flex"):
+            v = pk.get(k, 0.0)
+            pk[k] = {a: float(b) for a, b in v.items()} if isinstance(v, dict) else float(v)
+        if pk.get("window"):
+            pk["window"] = [float(pk["window"][0]), float(pk["window"][1])]
+        else:
+            pk["window"] = None
+        out["peaks"] = pk
+    else:
+        out["peaks"] = None
+    return out
+
+
 @dataclass
 class LayerSpec:
     """
@@ -81,6 +170,7 @@ class LayerSpec:
     sld_real_bounds: tuple | None = None
     sld_imag_bounds: tuple | None = None
     constant_sld: dict | None = None
+    optics: dict | None = None      # linear-combination optical constants (normalize_optics)
 
     def __post_init__(self):
         self.thickness = float(self.thickness)
@@ -88,6 +178,7 @@ class LayerSpec:
         for f in _BOUND_FIELDS:
             setattr(self, f, _bound(getattr(self, f)))
         self.sld_offset = _offset(self.sld_offset)
+        self.optics = normalize_optics(self.optics)
         if self.material is None and self.constant_sld is None:
             self.constant_sld = {"real": 0.0, "imag": 0.0}
 
@@ -147,6 +238,20 @@ class InstrumentSpec:
         return asdict(self)
 
 
+def optics_coefficients(o, layer):
+    """Names of the coefficients of an optics spec that can vary (scale, mix, and the
+    peak dh / dmu / dw terms, whose bounds are resolved from the peak model at build time)."""
+    names = []
+    if isinstance(o["scale"], list) and o["scale"][3]:
+        names.append(f"{layer} - c:scale")
+    names += [f"{layer} - c:{m['name']}" for m in o["mix"]
+              if isinstance(m["coef"], list) and m["coef"][3]]
+    pk = o.get("peaks")
+    if pk and (pk["height"] or pk["pos_flex"] or pk["fwhm_flex"]):
+        names.append(f"{layer} - peaks")        # placeholder: resolved to dh/dmu/dw per peak
+    return names
+
+
 @dataclass
 class ModelRecipe:
     name: str
@@ -170,9 +275,15 @@ class ModelRecipe:
         self.links = _norm_links(self.links)
 
     @property
+    def has_shared_optics(self):
+        """True if a layer's optical-constant coefficients are shared across energies."""
+        return any(l.optics and l.optics["shared"] and optics_coefficients(l.optics, l.name)
+                   for l in self.layers)
+
+    @property
     def is_linked(self):
         """True if some parameter is shared across energies (global fit)."""
-        return bool(self.links and self.links["params"])
+        return bool(self.links and self.links["params"]) or self.has_shared_optics
 
     def overrides_at(self, energy):
         return [o for o in self.overrides if abs(o["energy"] - float(energy)) < 1e-3]
@@ -193,7 +304,11 @@ class ModelRecipe:
         return self.layer_order.index(self.layer(name).name)
 
     def materials_used(self):
-        return sorted({l.material for l in self.layers if l.material})
+        used = {l.material for l in self.layers if l.material}
+        for l in self.layers:
+            if l.optics:
+                used |= {m["material"] for m in l.optics["mix"]}
+        return sorted(used)
 
     # --- serialisation ----------------------------------------------------
     def to_json(self):
@@ -694,6 +809,31 @@ def validate(r, known_materials=None):
         if (not l.is_constant and l.sld_offset is None
                 and l.sld_real_bounds is None and l.sld_imag_bounds is None):
             pass
+    for l in r.layers:
+        if not l.optics:
+            continue
+        if l.is_constant or not l.material:
+            errors.append(f"layer '{l.name}': optics needs a material (the reference table)")
+        if l.sld_offset or l.sld_real_bounds or l.sld_imag_bounds:
+            errors.append(f"layer '{l.name}': optics replaces the per-energy SLD window; "
+                          f"clear sld_offset / sld_*_bounds")
+        if known_materials is not None:
+            for m in l.optics["mix"]:
+                if m["material"] not in known_materials:
+                    errors.append(f"layer '{l.name}': mix material '{m['material']}' "
+                                  f"is not registered")
+        if not any(isinstance(c, list) and c[3] for c in
+                   [l.optics["scale"]] + [m["coef"] for m in l.optics["mix"]]) \
+                and not (l.optics["peaks"] and (l.optics["peaks"]["height"]
+                                                or l.optics["peaks"]["pos_flex"]
+                                                or l.optics["peaks"]["fwhm_flex"])):
+            warnings.append(f"layer '{l.name}': optics has no free coefficient "
+                            f"(the layer is just its reference table)")
+    for o in r.overrides:
+        if o["layer"] in names and r.layer(o["layer"]).optics and (
+                "sld_real" in o or "sld_imag" in o or "sld_offset" in o):
+            errors.append(f"override at {o['energy']:g} eV sets the SLD of optics layer "
+                          f"'{o['layer']}'")
     for o in r.overrides:
         if o["layer"] not in names:
             errors.append(f"override at {o['energy']:g} eV names missing layer "
@@ -757,6 +897,8 @@ def layer_table(r):
     for l in r.layers:
         if l.is_constant:
             sld = f"const {l.constant_sld['real']:g}+{l.constant_sld['imag']:g}j"
+        elif l.optics:
+            sld = "optics (see below)"
         elif l.sld_real_bounds or l.sld_imag_bounds:
             sld = f"abs re {_fmt_b(l.sld_real_bounds)}, im {_fmt_b(l.sld_imag_bounds)}"
         else:
@@ -774,6 +916,9 @@ def layer_table(r):
         f"{'auto' if ins.bkg is None else f'{ins.bkg:g}'} x{list(ins.bkg_bounds)} "
         f"{'vary' if ins.vary_bkg else 'fixed'} | dq={ins.dq:g} "
         f"{list(ins.dq_bounds) if ins.vary_dq else '(fixed)'}")
+    for l in r.layers:
+        if l.optics:
+            lines.append(f"optics {l.name}: " + _fmt_optics(l))
     for o in r.overrides:
         lines.append("override " + _fmt_override(o, r))
     if r.seed:
@@ -781,6 +926,31 @@ def layer_table(r):
     if r.links:
         lines.append("links " + _fmt_links(r.links))
     return "\n".join(lines)
+
+
+def _fmt_coef(c):
+    if c is None:
+        return "fixed 1"
+    if isinstance(c, float):
+        return f"fixed {c:g}"
+    return f"[{c[0]:g}, {c[1]:g}] start {c[2]:g}" + ("" if c[3] else " fixed")
+
+
+def _fmt_optics(l):
+    o = l.optics
+    parts = [f"{l.material} x scale {_fmt_coef(o['scale'])}"]
+    for m in o["mix"]:
+        parts.append(f"+ {m['material']} x {m['name']} {_fmt_coef(m['coef'])}")
+    pk = o.get("peaks")
+    if pk:
+        src = pk.get("model") or f"fit {pk['fit']}"
+        fl = ", ".join(f"{k}={pk[k]}" for k in ("height", "pos_flex", "fwhm_flex") if pk[k])
+        parts.append(f"+ building block {src} ({pk['kk']['formula']} @ {pk['kk']['density']:g}; "
+                     f"{fl or 'no free terms'}"
+                     + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "") + ")")
+    parts.append("coefficients " + ("shared across energies (global fit)" if o["shared"]
+                                    else "per energy"))
+    return "; ".join(parts)
 
 
 def _fmt_links(lk):

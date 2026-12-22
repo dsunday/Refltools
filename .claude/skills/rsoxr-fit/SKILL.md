@@ -45,6 +45,7 @@ Any older notebook h5 can be read by plot/fits/nuts/jaxns commands via
 | "use X for SOC" / "SOG from file F" / "SiO2 from formula at 2.2 g/cc" | `p.add_material(name, kind="file"\|"fit_csv", path=...)` or `kind="formula", formula=, density=`. Standard substrate files: `/homes/dfs1/Refltools/OC/Si_SLD.txt`, `/homes/dfs1/Refltools/OC/SiO2_Dean_SLD.txt`. If unspecified, look at the sample's CMAES notebook (cell with `material_sld_arrays`) and propose those, stated as assumptions. |
 | "build Model1: air / SOG 335 ±5 / SOC / SiO2 / Si, SOG SLD ±3" | `p.new_model("Model1", [LayerSpec(...), ...], InstrumentSpec(...), description=...)` — show `p.show_model` before saving (see protocol). |
 | "Model2 = Model1 + SOG2 layer above SOG, 15 Å (10–20)" | `p.derive("Model1", "Model2", [ops...], description=...)`; show the diff. |
+| "fit SOC pinned to its reference, SOG free, and a thin top layer from a building block / reference spectrum" / "scale the layer by density" / "blend of two materials" / "peak heights free, position and FWHM only a little" | **Optics layers** (below): `LayerSpec(..., optics={...})` / op `set_layer` with `optics=`. Pinned reference ×density = `scale`; blend = `mix`; building block = `peaks`. Shared coefficients ⇒ one global fit over the energy set (like `link`). |
 | "…starting from Model2's fit" | add `seed_from="Model2"` to `derive`. |
 | "ModelNg = ModelN with SOG thickness/roughness shared across energies (global fit)" | `p.derive("ModelN", "ModelNg", [{"op": "link", "layer": "SOG"}, ...])` (params default thickness+roughness; `"params": "thickness"` for one). Energy set is part of the model: `{"op": "link_energies", "energies": [...], "erange": [lo, hi]}` (default all data energies; resolved to data energies on save). `run fit` on a linked model = ONE global Sep-CMA-ES over its energy set (`--energies/--erange` refused); stored per energy under one run index with `global_chi2_total`; "best" = lowest global total. Report total χ², χ²/(N−P) and the shared values from the job output. Check first with `p.build_global("ModelNg")["checks"]`. Seeding from a per-energy model → shared start = median of the seeded values. |
 | "…start only SOC/SiO2 from Model2's fit" | `derive(..., seed_from="Model2", seed_layers=["SOC", "SiO2"])` (instrument too unless `seed_instrument=False`); other layers start from recipe values. Use this when adding/splitting layers — a full seed would stack new layers on an already-full thickness. `derive` without `seed_from` drops the parent's seed. |
@@ -110,6 +111,40 @@ separately (e.g. SOG2 from the same file as SOG), register a second material fro
 the same source (`src = p.material("SOG"); p.add_material("SOG2", kind=src.kind, path=src.path)`)
 and `set_material`. Note: each layer's fit parameters are already independent;
 only the starting table is shared otherwise — say so.
+
+**Optics layers (linear-combination optical constants, 2026-12-22,
+`rsoxr_harness/optics.py`).** Instead of one free sld/isld per energy, a layer's
+SLD(E) = Σ cⱼ·Tⱼ(E) with tables Tⱼ and a few free coefficients cⱼ (shared across
+energies by default = ONE global CMA-ES fit, `optics["shared"]=False` → per energy):
+```python
+LayerSpec("TopLayer", "TopRef", 30, 4, (20, 40, True), (1, 8, True), optics={
+    "scale": (0.7, 1.3, 1.0),                      # × the layer's material table (density / amplitude); None = fixed 1
+    "mix":   [{"name": "B", "material": "SOGres", "coef": (0, 1, 0.2)}],   # blend: + c·table
+    "peaks": {"model": "pm", "kk": {"formula": "C12O2H9", "density": 1.3},  # or "fit": <nexafs fit>
+              "shift": 0.0, "which": None,         # E_model = E + shift; None = all peaks
+              "height": 0.5, "pos_flex": 0.2, "fwhm_flex": 0.1}})   # ± frac / ± eV / ± frac of FWHM
+```
+- Rigid reference (SOC pinned, density free): `optics={"scale": (lo, hi, 1.0)}`, SOG stays
+  `sld_offset`-free as usual. `material` is the reference table (e.g. `export-sld --register-as`,
+  or `nexafs export` of the building block).
+- Building block = the reference table plus KK-consistent *deviation* tables of the peak
+  model (heights `dh:<peak>`, positions `dmu:<peak>`, FWHM `dw:<peak>`). Position / FWHM
+  terms are FIRST-ORDER tangent components (coefficient = height × shift), exact only for small
+  shifts: the build logs a warning when the error at the flex limits is > 5 % of the peak height
+  (1.5 eV peak ±0.2 eV ≈ 5 %). Edge step / baseline come from the reference table (not
+  re-fitted). Peak position/width/shift beyond the flex → refit the peak model, don't widen the flex.
+- Density × heights is bilinear and not supported: `scale` multiplies the reference table, the
+  `dh` terms are absolute isld units. Blend: a·A + b·B (report ρ = a+b, φ = a/(a+b)).
+- The job prints the effective peaks after the fit (height ref→fit, shift, ΔFWHM, flags
+  for coefficients beyond the flex limit); `optics.effective_peaks(project, recipe, values)`.
+- Coefficient names `<layer> - c:scale|c:<mix>|dh:<peak>|dmu:<peak>|dw:<peak>`; stored per energy
+  in the h5 like any parameter; `<layer> - sld/isld` hold the derived values (plots work).
+- Not supported: `sld_offset`/overrides on an optics layer, escan (guard raises), global NUTS/JAXNS
+  (same as `link`). KK tables cached in `<project>/optics/`; kkcalc runs single-threaded
+  without adaptive refinement (the escan helper's default `curve_tolerance=0.05` takes minutes on a
+  fine 0.1 eV grid).
+- GPU: `gpu_reflect.ModelsBatchBuilder` switches to a per-energy linear map for these layers
+  (`_linear`); every other model keeps the old scatter path (bit-identical).
 
 ## Conventions (this user's data)
 

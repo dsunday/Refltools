@@ -269,7 +269,8 @@ def _run_global_fit(project, job, recipe):
         save_batch_to_h5(res, project.sample_name, model, project.h5_path,
                          energy_list=elist, run_index=idx)
         runs = _tag_runs(project, model, elist, recipe, job)
-        shared = {f"{l} - {'thick' if pn == 'thickness' else 'rough'}": float(sp.value)
+        shared = {(f"{l} - {'thick' if pn == 'thickness' else 'rough'}"
+                   if pn in ("thickness", "roughness") else sp.name): float(sp.value)
                   for (l, pn), sp in g["shared_params"].items()}
         with h5py.File(project.h5_path, "a") as f:
             for e in elist:
@@ -298,6 +299,12 @@ def _run_global_fit(project, job, recipe):
           flush=True)
     for k, v in shared.items():
         print(f"[harness]   shared {k} = {v:.4g}", flush=True)
+    if g.get("optics_info"):
+        from . import optics as OPT
+        eff = OPT.effective_peaks(project, recipe, shared)
+        if eff:
+            print(OPT.format_effective(eff), flush=True)
+            out["optics_peaks"] = eff
     return out
 
 

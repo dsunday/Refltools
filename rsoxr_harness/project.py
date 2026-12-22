@@ -683,14 +683,14 @@ class FitProject:
         from refnx.analysis import GlobalObjective, Parameter
         r = model if isinstance(model, R.ModelRecipe) else self.get_model(model)
         if not r.is_linked:
-            raise ProjectError(f"{r.name} has no links; use build_objectives")
+            raise ProjectError(f"{r.name} has no links or shared optics; use build_objectives")
         elist = self.link_energy_list(r)
         built = self.build_objectives(r, elist, verbose=verbose)
         objs = [built["objectives"][e] for e in elist]
         n_free_indep = sum(len(o.varying_parameters()) for o in objs)
         shared = {}
         attr = {"thickness": "thick", "roughness": "rough"}
-        for layer, ps in r.links["params"].items():
+        for layer, ps in ((r.links or {}).get("params") or {}).items():
             for pn in ps:
                 slabs = []
                 for e, o in zip(elist, objs):
@@ -708,12 +708,15 @@ class FitProject:
                 for sl in slabs:
                     setattr(sl, attr[pn], sp)
                 shared[(layer, pn)] = sp
+        for (layer, key), sp in built["optics"]["shared"].items():
+            shared[(layer, key)] = sp                        # shared optics coefficients
         gobj = GlobalObjective(objs)
         out = {"global_objective": gobj, "objectives": objs,
                "structures": [o.model.structure for o in objs],
                "models": [o.model for o in objs],
                "sample_names": [str(e) for e in elist], "energy_list": elist,
                "shared_params": shared, "linked": True,
+               "optics_info": built["optics"]["info"],
                "seed_report": built["seed_report"]}
         if check:
             out["checks"] = self._check_global(out, n_free_indep)
@@ -732,8 +735,11 @@ class FitProject:
         for (layer, pn), sp in g["shared_params"].items():
             for st in g["structures"]:
                 c = [x for x in st if x.name == layer][0]
-                if getattr(c, attr[pn]) is not sp:
-                    raise ProjectError(f"{layer} {pn} is not the shared parameter")
+                if pn in attr:
+                    if getattr(c, attr[pn]) is not sp:
+                        raise ProjectError(f"{layer} {pn} is not the shared parameter")
+                elif not any(q is sp for q in getattr(c, "coefs", ())):
+                    raise ProjectError(f"{layer} {pn} is not the shared coefficient")
         chi_g = float(g["global_objective"].chisqr())
         chi_s = sum(float(o.chisqr()) for o in g["objectives"])
         if not np.isclose(chi_g, chi_s, rtol=1e-9):
@@ -835,7 +841,11 @@ class FitProject:
                 sample_name=self.sample_name, verbose=True, **kw)
         missing = [e for e in elist if e not in objectives]
         seed_report = None
+        optics = {"shared": {}, "info": {}}
         if not missing:
+            if any(l.optics for l in r.layers):
+                from . import optics as OPT
+                optics = OPT.attach_recipe_optics(self, r, objectives, elist)
             # overrides first so seeds are clipped to the overridden bounds;
             # re-applied after seeding so value overrides still win
             for e in elist:
@@ -849,6 +859,12 @@ class FitProject:
                     seed_report["seeded"][e] = n
                     if clipped:
                         seed_report["clipped"][e] = clipped
+                for (lay, key), sp in optics["shared"].items():
+                    # one shared coefficient was overwritten energy by energy: start at the median
+                    got = [float(v[sp.name]) for v in vals.values() if sp.name in v
+                           and R.seed_selects(r.seed, sp.name)]
+                    if got:
+                        sp.value = float(np.clip(np.median(got), sp.bounds.lb, sp.bounds.ub))
             for e in elist:
                 R.apply_overrides(r, e, objectives[e], rebound=False)
         if missing:
@@ -857,7 +873,8 @@ class FitProject:
             raise ProjectError(f"{r.name}: failed to build at {missing} eV\n"
                                + "\n".join(errs[:10]))
         return {"objectives": objectives, "structures": structures,
-                "models": models, "energies": elist, "seed_report": seed_report}
+                "models": models, "energies": elist, "seed_report": seed_report,
+                "optics": optics}
 
     def load_best(self, model, energies=None, criteria="best", **kw):
         return load_best(self, model, energies, criteria, **kw)
@@ -938,7 +955,7 @@ def load_best(project, model, energies=None, criteria="best", h5=None,
             vals = pt[pt.energy == e].set_index("param")["value"]
             obj = objs[e]
             for p in obj.parameters.flattened():
-                if p.name in vals.index:
+                if p.name in vals.index and p.constraint is None:
                     p.value = float(vals[p.name])
             chi = float(obj.chisqr())
             if not np.isclose(chi, stored, rtol=1e-6):

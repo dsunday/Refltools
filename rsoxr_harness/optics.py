@@ -1,0 +1,382 @@
+"""
+optics.py
+---------
+Linear-combination layers: a layer whose SLD at every energy is
+
+    SLD(E) = Σ_j  c_j · T_j(E)            (real and imaginary part)
+
+with tabulated component tables T_j (a reference spectrum, a second material for
+a blend, the KK-consistent tables of NEXAFS building-block peaks and of their
+position / width derivatives) and free coefficients c_j.  The coefficients are
+ordinary refnx Parameters; one Parameter object shared by all energies makes the
+layer's optical constants a *global* model (a handful of numbers instead of one
+free SLD per energy).
+
+Why linear:  the GPU kernels map free parameters to slab cells through a linear
+map (gpu_reflect._build_param_map); everything here — density / amplitude scale,
+blend fractions, peak heights, and the position / FWHM flexibility of a peak
+(first-order tangent components, see peak_components) — enters that map linearly.
+
+LinCombSlab is a refnx Slab that (a) lists the coefficient Parameters among its
+parameters (refnx drops anything appended to a stock Slab's parameters, and the
+constraint on the SLD alone does not make a dependency visible to
+objective.parameters.flattened()), and (b) carries `linear_optics = True` so
+gpu_reflect.ModelsBatchBuilder switches to its per-energy linear map.
+"""
+import numpy as np
+from refnx.analysis import Parameter, Parameters
+from refnx.reflect import Slab
+
+
+class LinCombSlab(Slab):
+    """Slab with extra coefficient Parameters (see module docstring)."""
+    linear_optics = True
+
+    def __init__(self, thick, sld, rough, name="", vfsolv=0, interface=None, coefs=()):
+        super().__init__(thick, sld, rough, name=name, vfsolv=vfsolv, interface=interface)
+        self.coefs = list(coefs)
+
+    @property
+    def parameters(self):
+        p = super().parameters
+        p.data = list(p.data) + list(self.coefs)
+        return p
+
+    @classmethod
+    def from_slab(cls, slab, coefs=()):
+        new = cls(slab.thick, slab.sld, slab.rough, name=slab.name,
+                  vfsolv=slab.vfsolv, interface=slab.interfaces, coefs=coefs)
+        return new
+
+
+def make_coefficient(name, spec):
+    """
+    spec: number (fixed) | (lo, hi, start) | (lo, hi, start, vary) | dict
+    → refnx Parameter, or a float if fixed.
+    """
+    if isinstance(spec, dict):
+        lo, hi, start = spec["lo"], spec["hi"], spec["start"]
+        vary = spec.get("vary", True)
+    elif isinstance(spec, (list, tuple)):
+        lo, hi, start = (float(x) for x in spec[:3])
+        vary = bool(spec[3]) if len(spec) > 3 else True
+    else:
+        return float(spec)
+    if not vary or hi <= lo:
+        return float(start)
+    if not lo <= start <= hi:
+        raise ValueError(f"coefficient {name}: start {start} outside [{lo}, {hi}]")
+    return Parameter(float(start), name=name, vary=True, bounds=(float(lo), float(hi)))
+
+
+def attach(structure, layer, tables, coefs, energy):
+    """
+    Turn structure[layer] into a LinCombSlab whose SLD is Σ coef·table at `energy`.
+
+    tables : [(name, ndarray [E, Re, Im])] component tables (interpolated at `energy`)
+    coefs  : {name: Parameter | float}
+    Returns the list of coefficient Parameters (varying ones) attached.
+    """
+    idx = [i for i, c in enumerate(structure) if c.name == layer]
+    if len(idx) != 1:
+        raise KeyError(f"layer '{layer}' found {len(idx)}× in the structure")
+    i = idx[0]
+    slab = structure[i]
+    re_expr, im_expr, attached = 0.0, 0.0, []
+    for name, tab in tables:
+        c = coefs[name]
+        tr = float(np.interp(energy, tab[:, 0], tab[:, 1]))
+        ti = float(np.interp(energy, tab[:, 0], tab[:, 2]))
+        re_expr = re_expr + c * tr
+        im_expr = im_expr + c * ti
+        if isinstance(c, Parameter):
+            attached.append(c)
+    slab.sld.real.constraint = re_expr
+    slab.sld.imag.constraint = im_expr
+    structure[i] = LinCombSlab.from_slab(slab, coefs=attached)
+    return attached
+
+
+# ---------------------------------------------------------------------------
+# component tables from a recipe layer
+# ---------------------------------------------------------------------------
+import hashlib
+import json
+import os
+
+FWHM2SIG = 2.0 * np.sqrt(2.0 * np.log(2.0))
+OUTER_STEP = 2.0
+
+
+def coef_key(kind, name):
+    return f"{kind}:{name}"
+
+
+def kk_grid(Ed, window=None, step=0.1, outer=OUTER_STEP):
+    """Energy nodes for the KK transforms: `step` over the data range (every data
+    energy is a node), `outer` eV outside, ending at the window edges (default
+    data range −20 / +30 eV, as the energy-scan fits)."""
+    Ed = np.asarray(sorted(set(float(e) for e in Ed)))
+    lo, hi = window or (np.floor(Ed[0]) - 20.0, np.ceil(Ed[-1]) + 30.0)
+    f0, f1 = Ed[0] - 1.0, Ed[-1] + 1.0
+    parts = [[lo, hi], np.arange(f0, f1 + step / 2, step), Ed,
+             np.arange(lo, f0, outer), np.arange(f1, hi + outer / 2, outer)]
+    E = np.unique(np.round(np.concatenate([np.atleast_1d(p) for p in parts]), 6))
+    E = E[(E >= lo) & (E <= hi)]
+    keep = np.concatenate([[True], np.diff(E) > 1e-3])          # drop near-duplicates
+    keep |= np.isin(E, Ed)
+    return E[keep]
+
+
+def _gauss(x, mu, w):
+    sg = w / FWHM2SIG
+    g = np.exp(-0.5 * ((x - mu) / sg) ** 2)
+    return g, g * (x - mu) / sg ** 2, g * (x - mu) ** 2 / (sg ** 3 * FWHM2SIG)
+
+
+def tangent_error(mu, w, dmu, dw, x=None):
+    """Max |exact − first-order| of a unit-height Gaussian for a shift dmu / width change dw,
+    as a fraction of its height (the accuracy of the position / FWHM flexibility terms)."""
+    x = np.linspace(mu - 4 * w, mu + 4 * w, 801) if x is None else x
+    g, gm, gw = _gauss(x, mu, w)
+    err = 0.0
+    for s in (-1, 1):
+        e1, _, _ = _gauss(x, mu + s * dmu, w)
+        e2, _, _ = _gauss(x, mu, w + s * dw)
+        err = max(err, np.abs(e1 - g - s * dmu * gm).max(), np.abs(e2 - g - s * dw * gw).max())
+    return float(err)
+
+
+def _kk_call(args):
+    """(sld, isld) on the grid E for an isld curve x: kkcalc transform with the curve's end nodes
+    spliced into the formula's tabulated tails.  Same maths as escan._kk_call, but without
+    kkcalc's adaptive point insertion (curve_tolerance): that only adds output points between
+    the nodes (all values at the nodes are identical) and on a fine 0.1 eV grid with curved
+    Im it runs for minutes."""
+    E, x, formula, density, window = args
+    from NEXAFS import EnergytoWavelength, imag_SLD_to_real_SLD
+    s4 = np.column_stack((E, np.zeros_like(E), x, EnergytoWavelength(E)))
+    _, out = imag_SLD_to_real_SLD(s4, chemical_formula=formula, density=density,
+                                  merge_points=list(window), curve_tolerance=None)
+    m = (out[:, 0] >= E.min()) & (out[:, 0] <= E.max())
+    o = np.asarray(out[m][:, :3], dtype=float)
+    return np.interp(E, o[:, 0], o[:, 1]), np.interp(E, o[:, 0], o[:, 2])
+
+
+def _single_thread():
+    """Entered context limiting BLAS/OpenMP threads to 1 (caller calls __exit__)."""
+    try:
+        from threadpoolctl import threadpool_limits
+        ctx = threadpool_limits(limits=1)
+        ctx.__enter__()
+        return ctx
+    except Exception:                                   # threadpoolctl missing: best effort
+        class _N:
+            def __exit__(self, *a):
+                return None
+        return _N()
+
+
+def _peak_model(project, pk):
+    from . import nexafs as NX
+    if "fit" in pk:
+        fr = NX.load_fit(project, pk["fit"])
+        if fr.get("signal") not in (None, "isld"):
+            raise ValueError(f"nexafs fit '{pk['fit']}' was fitted to {fr['signal']}, not isld")
+        return fr["fitted_model"], float(fr.get("energy_shift", 0.0))
+    return NX.get_model(project, pk["model"]), 0.0
+
+
+def _per_peak(v, name):
+    return float(v.get(name, 0.0)) if isinstance(v, dict) else float(v)
+
+
+def component_tables(project, recipe, layer, energies=None, log=print):
+    """
+    Tables and coefficient specs of one optics layer.
+
+    → dict(tables = [(key, ndarray [E, Re, Im])],   key like 'c:scale', 'dh:p1', ...
+           specs  = {key: float (fixed) | (lo, hi, start)},
+           peaks  = {peak name: {...nominal values, tangent error...}},
+           E      = KK grid)
+    `energies` = the energies the model is evaluated at (default: all project energies;
+    the KK grid always covers all of them so the tables do not depend on the subset).
+    """
+    l = recipe.layer(layer)
+    o = l.optics
+    Ed = sorted(set(float(e) for e in (project.energies if energies is None else energies))
+                | set(float(e) for e in project.energies))
+    base = project.material_array(l.material)[:, :3]
+    tables, specs = [], {}
+
+    def add(key, tab, spec):
+        tables.append((key, tab))
+        specs[key] = spec
+
+    sc = o["scale"]
+    add("c:scale", base, 1.0 if sc is None else (sc if isinstance(sc, float) else tuple(sc[:3]) + ((sc[3],) if not sc[3] else ())))
+    for m in o["mix"]:
+        c = m["coef"]
+        add(coef_key("c", m["name"]), project.material_array(m["material"])[:, :3],
+            c if isinstance(c, float) else tuple(c[:3]) + ((c[3],) if not c[3] else ()))
+    info = {}
+    E = None
+    pk = o.get("peaks")
+    if pk:
+        m, shift0 = _peak_model(project, pk)
+        shift = shift0 + pk["shift"]
+        E = kk_grid(Ed, pk["window"], pk["step"])
+        names = pk["which"] or [p["name"] for p in m["peaks"]]
+        have = {p["name"]: p for p in m["peaks"]}
+        miss = [n for n in names if n not in have]
+        if miss:
+            raise ValueError(f"layer {layer}: peaks {miss} not in the peak model "
+                             f"(has {sorted(have)})")
+        key = hashlib.sha1(json.dumps(
+            {"pk": pk, "peaks": {n: have[n] for n in names}, "shift": shift,
+             "E": np.round(E, 4).tolist(), "base": np.round(base[::max(1, len(base) // 50)], 6).tolist()},
+            sort_keys=True, default=float).encode()).hexdigest()[:14]
+        cache = os.path.join(project.path, "optics", f"{layer}_{key}.npz")
+        comps = None
+        if os.path.exists(cache):
+            r = np.load(cache)
+            comps = {k: (r[k + "_re"], r[k + "_im"]) for k in r["keys"]}
+        else:
+            f, d = pk["kk"]["formula"], pk["kk"]["density"]
+            win = [E[0], E[-1]]
+            # kkcalc's BLAS calls otherwise grab every core (user's 50 % CPU rule)
+            _limit = _single_thread()
+            x_seed = np.maximum(np.interp(E, base[:, 0], base[:, 2]), 1e-3)
+            _, it = _kk_call((E, x_seed, f, d, win))
+            x0 = x_seed.copy()
+            x0[0], x0[-1] = it[0], it[-1]
+            s0, i0 = _kk_call((E, x0, f, d, win))
+            comps, dev = {}, 0.0
+            for n in names:
+                p = have[n]
+                mu, w = p["energy"]["value"], p["width"]["value"]
+                g, gm, gw = _gauss(E + shift, mu, w)
+                for kind, dvec in (("dh", g), ("dmu", gm), ("dw", gw)):
+                    dd = dvec.copy()
+                    dd[0] = dd[-1] = 0.0
+                    s, i = _kk_call((E, x0 + dd, f, d, win))
+                    comps[coef_key(kind, n)] = (s - s0, i - i0)
+                    dev = max(dev, float(np.abs((i - i0) - dd).max()))
+            _limit.__exit__(None, None, None)
+            log(f"[optics] {layer}: KK tables for {len(names)} peaks on {E.size} nodes "
+                f"({E[0]:g}–{E[-1]:g} eV); max |ΔIm − d| = {dev:.1e}")
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            np.savez(cache, keys=np.array(list(comps)),
+                     **{k + "_re": v[0] for k, v in comps.items()},
+                     **{k + "_im": v[1] for k, v in comps.items()})
+        for n in names:
+            p = have[n]
+            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"]
+            hf = _per_peak(pk["height"], n)
+            pf = _per_peak(pk["pos_flex"], n)
+            wf = _per_peak(pk["fwhm_flex"], n)
+            hmax = h * (1.0 + hf)
+            terms = {}
+            if hf:
+                terms["dh"] = (-hf * h, hf * h, 0.0)
+            if pf:
+                terms["dmu"] = (-pf * hmax, pf * hmax, 0.0)
+            if wf:
+                terms["dw"] = (-wf * w * hmax, wf * w * hmax, 0.0)
+            for kind, spec in terms.items():
+                k = coef_key(kind, n)
+                add(k, np.column_stack([E, *comps[k]]), spec)
+            info[n] = {"energy": mu - shift, "model_energy": mu, "width": w, "height": h,
+                       "height_frac": hf, "pos_flex": pf, "fwhm_flex": wf,
+                       "tangent_error": tangent_error(mu, w, pf, wf * w) if (pf or wf) else 0.0}
+            if info[n]["tangent_error"] > 0.05:
+                log(f"[optics] WARNING {layer} {n}: first-order position/FWHM terms are "
+                    f"{100 * info[n]['tangent_error']:.0f}% off at the flex limits "
+                    f"(peak FWHM {w:g} eV, ±{pf:g} eV, ±{100 * wf:g}%) — reduce the flex")
+    return {"tables": tables, "specs": specs, "peaks": info, "E": E}
+
+
+def attach_recipe_optics(project, recipe, objectives, energies, log=print):
+    """
+    Attach every optics layer of `recipe` to the per-energy objectives
+    (dict {energy: Objective}).  Coefficient Parameters are ONE object per
+    coefficient when the layer's optics are shared, else one per energy.
+    → {"shared": {(layer, key): Parameter}, "info": {layer: peak info}}
+    """
+    shared_out, info = {}, {}
+    for l in recipe.layers:
+        if not l.optics:
+            continue
+        comp = component_tables(project, recipe, l.name, energies, log=log)
+        info[l.name] = comp["peaks"]
+        shared = {}
+        for e in energies:
+            coefs = {}
+            for key, spec in comp["specs"].items():
+                if l.optics["shared"]:
+                    if key not in shared:
+                        shared[key] = make_coefficient(f"{l.name} - {key}", spec)
+                    coefs[key] = shared[key]
+                else:
+                    coefs[key] = make_coefficient(f"{l.name} - {key}", spec)
+            attach(objectives[e].model.structure, l.name, comp["tables"], coefs, e)
+        for key, c in shared.items():
+            if isinstance(c, Parameter):
+                shared_out[(l.name, key)] = c
+    return {"shared": shared_out, "info": info}
+
+
+# ---------------------------------------------------------------------------
+# reporting
+# ---------------------------------------------------------------------------
+def effective_peaks(project, recipe, values):
+    """
+    Effective building-block peaks of every optics layer from fitted coefficient
+    values {parameter name: value}:  height = c_scale·h₀ + dh,  shift = dmu / height,
+    ΔFWHM = dw / height  (the tangent terms carry height × shift).  Flags a position or
+    FWHM change beyond its configured limit (the limit is on the coefficient bound, so a
+    small effective height can exceed it) and a first-order error above 5 %.
+    → {layer: {peak: row}}
+    """
+    out = {}
+    for l in recipe.layers:
+        pk = l.optics and l.optics.get("peaks")
+        if not pk:
+            continue
+        m, shift0 = _peak_model(project, pk)
+        names = pk["which"] or [p["name"] for p in m["peaks"]]
+        have = {p["name"]: p for p in m["peaks"]}
+        sc = l.optics["scale"]
+        c0 = values.get(f"{l.name} - c:scale", 1.0 if sc is None else (sc if isinstance(sc, float) else sc[2]))
+        rows = {}
+        for n in names:
+            p = have[n]
+            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"]
+            g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, n)}", 0.0))
+            heff = c0 * h + g("dh")
+            dmu_eff = g("dmu") / heff if abs(heff) > 1e-12 else np.nan
+            dw_eff = g("dw") / heff if abs(heff) > 1e-12 else np.nan
+            pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)
+            rows[n] = {"energy": mu - shift0 - pk["shift"], "height_ref": c0 * h, "height": heff,
+                       "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff,
+                       "pos_flex": pf, "fwhm_flex": wf * w,
+                       "tangent_error": tangent_error(mu, w, abs(dmu_eff) if np.isfinite(dmu_eff) else 0.0,
+                                                      abs(dw_eff) if np.isfinite(dw_eff) else 0.0),
+                       "at_limit": bool((pf and abs(dmu_eff) > pf * 1.001)
+                                        or (wf and abs(dw_eff) > wf * w * 1.001))}
+        out[l.name] = rows
+    return out
+
+
+def format_effective(eff):
+    lines = []
+    for layer, rows in eff.items():
+        lines.append(f"{layer} building-block peaks (energy axis of the data):")
+        lines.append("  peak   E0 [eV]   height (ref → fit)   shift [eV]   FWHM [eV] (Δ)     1st-order err")
+        for n, r in rows.items():
+            flag = "  <-- beyond the flex limit" if r["at_limit"] else (
+                "  <-- tangent error > 5 %" if r["tangent_error"] > 0.05 else "")
+            lines.append(f"  {n:5s} {r['energy']:8.2f}   {r['height_ref']:7.3f} → {r['height']:7.3f}   "
+                         f"{r['dmu']:+8.3f}     {r['width']:6.3f} ({r['dwidth']:+.3f})     "
+                         f"{100 * r['tangent_error']:4.1f} %{flag}")
+    return "\n".join(lines)

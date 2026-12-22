@@ -493,6 +493,10 @@ class Problem:
         layers = recipe.layers
         self.lnames = [l.name for l in layers]
         kk_by_layer = {k["layer"]: k for k in spec.kk}
+        bad = [l.name for l in layers if l.optics]
+        if bad:
+            raise ValueError(f"escan does not support linear-combination optics layers {bad} "
+                             f"(use a KK layer / --isld-basis nexafs, or fit the angle scans)")
         for nm in kk_by_layer:
             if nm not in self.lnames:
                 raise ValueError(f"KK layer '{nm}' not in {spec.model} ({self.lnames})")
@@ -1327,6 +1331,23 @@ def plot(project, name, out_dir=None):
         axs[k].semilogy(Es, Rm, color=cols[0], lw=1.4, label="model")
         axs[k].set_ylabel(f"R at θ = {th:g}°")
         axs[-1].plot(Es, Rm / Rs, color=cols[k % len(cols)], lw=1.2, label=f"θ = {th:g}°")
+        # angle-scan (XRR) value at this scan's θ, one dot per angle-scan energy inside the scan:
+        # filled = measured (ln R interpolated in θ), ring = model angle-scan value at the same θ
+        if "Ea" in r:
+            for j, Eaj in enumerate(np.atleast_1d(r["Ea"])):
+                if not (Es.min() <= Eaj <= Es.max()):
+                    continue
+                tha, Ra_, Rmod = r["theta_angle"][j], r["angle_R"][j], r["Ra"][j]
+                ok = ~np.isnan(tha) & ~np.isnan(Ra_) & (Ra_ > 0)
+                if ok.sum() < 2 or not (tha[ok].min() <= th <= tha[ok].max()):
+                    continue
+                o = np.argsort(tha[ok])
+                Rd = float(np.exp(np.interp(th, tha[ok][o], np.log(Ra_[ok][o]))))
+                Rmo = float(np.exp(np.interp(th, tha[ok][o], np.log(np.maximum(Rmod[ok][o], 1e-12)))))
+                axs[k].plot([Eaj], [Rd], "o", ms=7, color=INK, mec="white", mew=1.0, zorder=5,
+                            label="angle scan (XRR) at this θ" if j == 0 else None)
+                axs[k].plot([Eaj], [Rmo], "o", ms=9, mfc="none", mec=cols[0], mew=1.3, zorder=4,
+                            label="model angle-scan value" if j == 0 else None)
     axs[0].legend(frameon=False, fontsize=8)
     axs[-1].axhspan(1 / 1.05, 1.05, color=GRID, lw=0)
     axs[-1].axhline(1, color=MUTED, lw=0.8)

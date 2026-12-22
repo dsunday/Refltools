@@ -853,6 +853,14 @@ class ModelsBatchBuilder:
             [get_slabs_scale_bkg(obj)[2] for obj in self.objectives]
         )  # (n_energies,)
         self.param_map = _build_param_map(self.objectives[0], self.free_params)
+        # energy-dependent linear optics (rsoxr_harness.optics): several free
+        # parameters can drive one slab cell and the slopes differ per energy,
+        # which the energy-0 map above cannot express → per-energy linear map
+        self._lin = []                        # [(k, row, col, slope (E,), p0 (E,))]
+        self._linear = any(getattr(c, "linear_optics", False)
+                           for obj in self.objectives for c in obj.model.structure)
+        if self._linear:
+            self._build_linear_map()
 
         # Persistent GPU arrays — constant data transferred to device once,
         # reused every generation without CPU→GPU round-trips.
@@ -889,6 +897,51 @@ class ModelsBatchBuilder:
                     self._bkg_k = k
 
         self._scatter_fn = self._make_scatter_fn()
+
+    def _build_linear_map(self):
+        """
+        Per-energy parameter→slab maps for models with energy-dependent linear
+        optics.  Cells driven by one parameter with the same slope/intercept at
+        every energy stay on the legacy `set` path (param_map); every other
+        cell is written as  base + Σ_k slope[e,k]·(p[e,k] − p0[e,k]), exact for
+        a map that is linear in the parameters.
+        """
+        free = [extract_free_params(o) for o in self.objectives]
+        names0 = [p.name for p in free[0]]
+        for e, f in zip(self.energies, free):
+            if [p.name for p in f] != names0:
+                raise ValueError(f"{e:g} eV free-parameter layout differs from "
+                                 f"{self.energies[0]:g} eV (linear optics needs one layout)")
+        maps = [_build_param_map(o, f) for o, f in zip(self.objectives, free)]
+        p0 = np.array([[p.value for p in f] for f in free])          # (E, n_free)
+        cells = {}                                                   # (row, col) -> {k: [(slope, intercept) | None per e]}
+        for ie, pm in enumerate(maps):
+            for k, mappings in enumerate(pm):
+                for en in mappings:
+                    if en[0] != 'slab':
+                        continue
+                    d = cells.setdefault((en[1], en[2]), {}).setdefault(
+                        k, [None] * self.n_energies)
+                    d[ie] = (en[3], en[4])
+        legacy = {}                                                  # k -> [entries kept on the set path]
+        for (row, col), drivers in cells.items():
+            ok = len(drivers) == 1
+            if ok:
+                (k, lst), = drivers.items()
+                ok = all(x is not None for x in lst) and all(
+                    np.isclose(x[0], lst[0][0], rtol=1e-9, atol=0)
+                    and np.isclose(x[1], lst[0][1], rtol=1e-9, atol=1e-12) for x in lst)
+            if ok:
+                legacy.setdefault(k, []).append(('slab', row, col, lst[0][0], lst[0][1]))
+            else:
+                for k, lst in drivers.items():
+                    sl = np.array([0.0 if x is None else x[0] for x in lst])
+                    self._lin.append((k, row, col, sl, p0[:, k].copy()))
+        pm0 = []
+        for k, mappings in enumerate(maps[0]):
+            keep = [en for en in mappings if en[0] != 'slab']        # scale / bkg
+            pm0.append(keep + legacy.get(k, []))
+        self.param_map = pm0
 
     def _build_smear_pads(self, quad_order):
         """Precompute per-energy smearing Q-quad and weights, padded to max_nq."""
@@ -951,6 +1004,10 @@ class ModelsBatchBuilder:
                 elif entry[0] == 'bkg':
                     bkg_out[:] = pop_flat[:, k]
 
+        for k, row, col, sl, p0 in self._lin:
+            layers_out[:, row, col] += (np.repeat(sl, popsize)
+                                        * (pop_flat[:, k] - np.repeat(p0, popsize)))
+
         return layers_out, scale_out, bkg_out
 
     def _make_scatter_fn(self):
@@ -968,6 +1025,8 @@ class ModelsBatchBuilder:
         slab_scatter = self._slab_scatter
         scale_k      = self._scale_k
         bkg_k        = self._bkg_k
+        lin = [(k, row, col, jnp.asarray(sl, jnp.float64), jnp.asarray(p0, jnp.float64))
+               for k, row, col, sl, p0 in self._lin]
 
         @jax.jit
         def scatter_fn(pop_matrix):
@@ -978,6 +1037,9 @@ class ModelsBatchBuilder:
                 layers = layers.at[:, :, row, col].set(
                     intercept + slope * pop_matrix[:, :, k]
                 )
+            for k, row, col, sl, p0 in lin:        # energy-dependent linear optics
+                layers = layers.at[:, :, row, col].add(
+                    sl[:, None] * (pop_matrix[:, :, k] - p0[:, None]))
             scale = base_scale_j[:, None] + jnp.zeros((n_e, pop_sz), jnp.float64)
             bkg   = base_bkg_j[:, None]   + jnp.zeros((n_e, pop_sz), jnp.float64)
             if scale_k is not None:
