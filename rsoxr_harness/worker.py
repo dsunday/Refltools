@@ -152,12 +152,30 @@ def global_cmaes(builder, x0, popsize, n_generations, seed=0, tol=1e-4,
     history = []
     gens_total = 0
     converged = False
+    strategy = Sep_CMA_ES(population_size=popsize,
+                          solution=np.zeros(builder.n_global, dtype=np.float64))
+    lb_j, w_j = jnp.asarray(lb), jnp.asarray(width)
+    # device loop (default): ask → clip → χ² → tell for check_every generations is ONE jitted fori_loop, so only the
+    # best χ² crosses to the host per block; REFLTOOLS_GLOBAL_CMAES=host keeps the per-generation host loop
+    use_device = os.environ.get("REFLTOOLS_GLOBAL_CMAES", "device").lower() != "host" \
+        and hasattr(builder, "fitness_jax")
+
+    def _gen(key, state, params, pen):
+        key, gk = jax.random.split(key)
+        pop, state = strategy.ask(gk, state, params)
+        uc = jnp.clip(pop, 0.0, 1.0)
+        chi = builder.fitness_jax(lb_j + uc * w_j).astype(jnp.float64) + pen * jnp.sum((pop - uc) ** 2, axis=1)
+        state, _ = strategy.tell(gk, pop, chi, state, params)
+        return key, state
+
+    @jax.jit
+    def _block(key, state, params, pen, n):
+        return jax.lax.fori_loop(0, n, lambda i, c: _gen(c[0], c[1], params, pen), (key, state))
+
     for k in range(n_restarts):
         start_u = (best[0] - lb) / width
         sig = min(sigma_init * 10.0 ** k, GLOBAL_SIGMA_MAX)
         pen = penalty * max(best[1], 1.0)
-        strategy = Sep_CMA_ES(population_size=popsize,
-                              solution=np.zeros(builder.n_global, dtype=np.float64))
         params = strategy.default_params.replace(std_init=sig)
         key = jax.random.PRNGKey(seed + k)
         key, ik = jax.random.split(key)
@@ -165,18 +183,24 @@ def global_cmaes(builder, x0, popsize, n_generations, seed=0, tol=1e-4,
         prev, bad, converged, gen = np.inf, 0, False, 0
         if verbose:
             print(f"  restart {k}: σ_init = {sig:g} of bound widths", flush=True)
-        for gen in range(n_generations):
-            key, gk = jax.random.split(key)
-            pop, state = strategy.ask(gk, state, params)
-            u = np.array(pop, dtype=np.float64)
-            uc = np.clip(u, 0.0, 1.0)
-            chi = builder.fitness(lb + uc * width) + pen * np.sum((u - uc) ** 2, axis=1)
-            state, _ = strategy.tell(gk, pop, jnp.array(chi, dtype=jnp.float64),
-                                     state, params)
-            if (gen + 1) % check_every == 0:
+        gen = 0
+        while gen < n_generations:
+            nb = min(check_every, n_generations - gen)
+            if use_device:
+                key, state = _block(key, state, params, jnp.float64(pen), jnp.int32(nb))
+            else:
+                for _ in range(nb):
+                    key, gk = jax.random.split(key)
+                    pop, state = strategy.ask(gk, state, params)
+                    u = np.array(pop, dtype=np.float64)
+                    uc = np.clip(u, 0.0, 1.0)
+                    chi = builder.fitness(lb + uc * width) + pen * np.sum((u - uc) ** 2, axis=1)
+                    state, _ = strategy.tell(gk, pop, jnp.array(chi, dtype=jnp.float64), state, params)
+            gen += nb
+            if nb == check_every:
                 b = float(state.best_fitness)
-                if verbose and (gen + 1) % (check_every * 10) == 0:
-                    print(f"  restart {k} gen {gen + 1:5d}  best χ²={b:.6g}", flush=True)
+                if verbose and gen % (check_every * 10) == 0:
+                    print(f"  restart {k} gen {gen:5d}  best χ²={b:.6g}", flush=True)
                 if np.isfinite(prev) and (prev - b) / max(prev, 1e-12) < tol:
                     bad += 1
                     if bad >= patience:
@@ -188,9 +212,9 @@ def global_cmaes(builder, x0, popsize, n_generations, seed=0, tol=1e-4,
         x = to_x(np.array(state.best_solution, dtype=np.float64))
         c = float(builder.fitness(x[None, :])[0])
         history.append(c)
-        gens_total += gen + 1
+        gens_total += gen
         if verbose:
-            print(f"  restart {k}: χ²={c:.6g} after {gen + 1} generations"
+            print(f"  restart {k}: χ²={c:.6g} after {gen} generations"
                   f"{' (converged)' if converged else ''}", flush=True)
         if c < best[1]:
             best = (x, c)

@@ -711,6 +711,44 @@ def test_global_cmaes_narrow_basin():
     assert c < c0 - 0.5 * (c0 - 1e3 - np.sum(((np.clip(xs, lb, ub) - xs) / (2e-3 * width)) ** 2)), (c, c0)
 
 
+def test_global_cmaes_device_loop_matches_host():
+    """The fori_loop (device) CMA-ES must reproduce the per-generation host loop: same keys, same penalised
+    tell; blocks of check_every generations incl. a short remainder block."""
+    import jax.numpy as jnp
+    from rsoxr_harness.worker import global_cmaes, GLOBAL_SIGMA_SEEDED
+    rng = np.random.default_rng(1)
+    n = 20
+    width = 10.0 ** rng.uniform(-1, 2, n)
+    lb = rng.uniform(-1, 1, n) * width
+    ub = lb + width
+    xs = lb + rng.uniform(0.3, 1.05, n) * width          # some optima past the upper bound
+
+    class Quad:
+        n_global = n
+        bounds = np.stack([lb, ub], axis=1)
+
+        def fitness(self, pop):
+            z = (np.atleast_2d(pop) - xs) / (0.05 * width)
+            return 10.0 + np.sum(z ** 2, axis=1)
+
+        def fitness_jax(self, pop):
+            z = (pop - jnp.asarray(xs)) / (0.05 * jnp.asarray(width))
+            return 10.0 + jnp.sum(z ** 2, axis=1)
+
+    x0 = lb + 0.5 * width
+    out = {}
+    for mode in ("host", "device"):
+        os.environ["REFLTOOLS_GLOBAL_CMAES"] = mode
+        try:
+            out[mode] = global_cmaes(Quad(), x0, 32, 130, tol=0, patience=10 ** 9, check_every=50,
+                                     sigma_init=0.05, n_restarts=2, verbose=False)
+        finally:
+            os.environ.pop("REFLTOOLS_GLOBAL_CMAES", None)
+    (xh, ch, ih), (xd, cd, idv) = out["host"], out["device"]
+    assert ih["generations_run"] == idv["generations_run"] == 260, (ih, idv)
+    assert abs(ch - cd) <= 1e-6 * max(ch, 1.0) and np.allclose(xh, xd, rtol=1e-6, atol=1e-9 * width.max()), (ch, cd)
+
+
 def _stoich_table(path, formula="C8H8", density=1.05):
     """KK-self-consistent [E, Re, Im] table for a known formula/density."""
     from Model_Setup import generate_sld_array_from_material
