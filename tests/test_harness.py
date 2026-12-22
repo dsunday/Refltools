@@ -1822,6 +1822,38 @@ def _optics_recipe(name="O1", shared=True, mix=None, peaks=True, scale=(0.7, 1.3
                                     scale_bounds=(0.5, 2.0)))
 
 
+def test_optics_tables_fast_match_per_table():
+    """dh/dmu/dw tables from the response matrix (M·d, no kkcalc transforms) equal the per-table kkcalc path."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import rsoxr_harness.optics as OPT
+    import rsoxr_harness.kkresponse as KRSP
+    p = synthetic()
+    _optics_peak_model(p)
+    r = _optics_recipe()
+    quiet = lambda *_: None
+    fast = OPT.component_tables(p, r, "Film", log=quiet)
+    shutil.rmtree(os.path.join(p.path, "optics"))                           # drop the cached tables
+    orig = KRSP.grid_matrix
+
+    def _no_fast(*a, **k):
+        raise ImportError("forced per-table path")
+    KRSP.grid_matrix = _no_fast
+    try:
+        slow = OPT.component_tables(p, r, "Film", log=quiet)
+    finally:
+        KRSP.grid_matrix = orig
+    assert [k for k, _ in fast["tables"]] == [k for k, _ in slow["tables"]]
+    assert any(k.startswith("dmu:") for k, _ in fast["tables"])
+    for (k, a), (_, b) in zip(fast["tables"], slow["tables"]):
+        assert a.shape == b.shape and np.allclose(a[:, 0], b[:, 0])
+        d = np.abs(a[:, 1:] - b[:, 1:]).max()
+        assert d < 2e-8 * max(1.0, np.abs(b[:, 1:]).max()), (k, d)
+
+
 def test_optics_recipe_spec():
     r = _optics_recipe(mix=[{"name": "B", "material": "SiO2", "coef": (0, 1, 0.2)}])
     assert R.ModelRecipe.from_json(json.loads(json.dumps(r.to_json()))).to_json() == r.to_json()
@@ -1991,17 +2023,18 @@ def test_escan_kk_response_fast_matches_per_node():
         print("      (skipped: kkcalc fork not installed)")
         return
     import rsoxr_harness.escan as X
+    import rsoxr_harness.kkresponse as KRSP
     rng = np.random.default_rng(0)
     inner = np.unique(np.round(np.sort(rng.uniform(266.0, 324.0, 60)), 3))
     E = np.concatenate([[260.0], inner, [330.0]])
     win = [260.0, 330.0]
     x_seed = 0.5 + np.exp(-((E - 285.0) / 3.0) ** 2)
-    orig, calls = X._kk_call, {"n": 0}
+    orig, calls = KRSP._kk_call, {"n": 0}
 
     def counted(a):
         calls["n"] += 1
         return orig(a)
-    X._kk_call = counted
+    KRSP._kk_call = counted
     tmp = tempfile.mkdtemp()
     old_env = os.environ.get("REFLTOOLS_KK_RESPONSE")
     try:
@@ -2020,7 +2053,7 @@ def test_escan_kk_response_fast_matches_per_node():
                 d = np.abs(got[rho][0][k] - leg[k]).max()
                 assert d < 2e-8, (rho, k, d)
     finally:
-        X._kk_call = orig
+        KRSP._kk_call = orig
         if old_env is None:
             os.environ.pop("REFLTOOLS_KK_RESPONSE", None)
         else:

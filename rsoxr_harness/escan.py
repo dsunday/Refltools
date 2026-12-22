@@ -440,70 +440,10 @@ def _kk_col(args):
 
 
 def _fast_response(cache_dir, E, x_seed, formula, density, window, log):
-    """KK response from the kkcalc fork's linear response matrix (kkcalc.kk_response), no per-node transforms.
-
-    With the end nodes pinned to the tabulated isld the map is
-        sld  = ρ·a(E) + M x_int,   isld = ρ·ai(E) + x_int           (x_int = isld at the interior nodes)
-    M depends only on the energy grid (not on formula or density: verified on 1142 cached responses, ≤ 1.5e-9),
-    a / ai only on formula + grid.  So: one M per grid (cached, built in ~0.1 s on CPU / ~1 ms on GPU), two ordinary
-    kkcalc transforms per (formula, grid) for a / ai (cached), and any density is a scalar multiply.
-    Returns (dict, info string) or raises (caller falls back to the per-column path)."""
-    from kkcalc import kk_response as KR                      # fork only (stock kkcalc → ImportError → fallback)
-    E = np.asarray(E, float)
-    n = E.size
-    if abs(E[0] - window[0]) > 1e-6 or abs(E[-1] - window[1]) > 1e-6 or n < 4 or not np.all(np.diff(E) > 0):
-        raise ValueError("grid does not span the merge window")
-    gkey = hashlib.sha1(np.round(E, 4).tobytes()).hexdigest()[:12]
-    gpath = os.path.join(cache_dir, f"kkgrid_{gkey}.npz")
-    merged = KR.merged_nodes(E, formula)
-    backend = os.environ.get("KKCALC_BACKEND", "numpy").lower()
-    backend = backend if backend.startswith("jax") else "numpy"
-    if os.path.exists(gpath):
-        M = np.load(gpath)["M"]
-    else:
-        Mf = KR.node_response(E, merged["X_before"], merged["X_after"], backend=backend)
-        M = np.array(Mf, dtype=float)                         # device → host once
-        M[:, 0] = M[:, -1] = 0.0                              # end nodes are pinned (as the per-column response)
-        os.makedirs(cache_dir, exist_ok=True)
-        np.savez(gpath, E=E, M=M)
-    Mi = M[:, 1:-1]
-    opath = os.path.join(cache_dir, f"kkoff_{formula}_{gkey}.npz")
-    if os.path.exists(opath):
-        o = np.load(opath)
-        a, ai_ends = o["a"], o["ai_ends"]
-        legacy_calls = 0
-    else:
-        xs = np.maximum(np.asarray(x_seed, float), 1e-3)      # an all-zero seed makes kkcalc return NaN
-        _, it = _kk_call((E, xs, formula, density, window))
-        x0 = xs.copy()
-        x0[0], x0[-1] = it[0], it[-1]
-        s0, _i0 = _kk_call((E, x0, formula, density, window))
-        a = (s0 - Mi @ x0[1:-1]) / density
-        ai_ends = np.array([it[0], it[-1]]) / density
-        # self-check against an independent legacy transform at another curve and density
-        rng = np.random.default_rng(0)
-        xi = np.maximum(x0[1:-1] * (1 + 0.3 * rng.standard_normal(n - 2)), 1e-3)
-        rho2 = 1.3 * density
-        seed2 = np.concatenate([[x0[0]], xi, [x0[-1]]])
-        _, it2 = _kk_call((E, seed2, formula, rho2, window))
-        x2 = seed2.copy()
-        x2[0], x2[-1] = it2[0], it2[-1]
-        s2, i2 = _kk_call((E, x2, formula, rho2, window))
-        err = max(float(np.abs(s2 - (rho2 * a + Mi @ xi)).max()),
-                  float(np.abs(i2[[0, -1]] - rho2 * ai_ends).max()))
-        if not err < 1e-6 * max(1.0, float(np.abs(s2).max())):
-            raise RuntimeError(f"fast response disagrees with the kkcalc transform by {err:.2e}")
-        np.savez(opath, a=a, ai_ends=ai_ends, E=E, formula=formula, check_err=err)
-        legacy_calls = 4
-    x0 = np.maximum(np.asarray(x_seed, float), 1e-3)
-    x0[0], x0[-1] = density * ai_ends[0], density * ai_ends[1]
-    s0 = density * a + Mi @ x0[1:-1]
-    i0 = x0.copy()
-    N = np.zeros((n, n))
-    N[np.arange(1, n - 1), np.arange(1, n - 1)] = 1.0         # interior isld is the input; ends pinned
-    return ({"x0": x0, "s0": s0, "i0": i0, "M": M, "N": N},
-            f"fast response matrix (grid cache {os.path.basename(gpath)}, {legacy_calls} kkcalc transforms, "
-            f"backend {backend})")
+    """KK response from the kkcalc fork's linear response matrix (rsoxr_harness.kkresponse), no per-node transforms:
+    sld = ρ·a(E) + M x_int, isld = ρ·ai(E) + x_int.  Raises (ImportError for stock kkcalc) → caller falls back."""
+    from .kkresponse import response_arrays
+    return response_arrays(cache_dir, E, x_seed, formula, density, window)
 
 
 def kk_response(cache_dir, E, x_seed, formula, density, window, workers=8, log=print):

@@ -191,6 +191,37 @@ def _per_peak(v, name):
     return float(v.get(name, 0.0)) if isinstance(v, dict) else float(v)
 
 
+def _fast_components(project, E, formula, window, names, have, shift, log, layer, cache):
+    """dh / dmu / dw tables as  M·d  (M = grid-only KK response of the kkcalc fork, rsoxr_harness.kkresponse) with the
+    Gaussian / derivative vectors d on the interior nodes: sld table = M_int d_int, isld table = d.  No kkcalc
+    transform at all (the per-table path ran 3 per peak + 2 on the fine grid).  None → caller uses the per-table path
+    (stock kkcalc or any failure)."""
+    try:
+        from .kkresponse import grid_matrix
+        M, _ = grid_matrix(os.path.join(project.path, "optics"), E, formula, window)
+    except ImportError:
+        return None
+    except Exception as e:
+        log(f"[optics] fast KK response unavailable ({type(e).__name__}: {e}); using per-table transforms")
+        return None
+    comps = {}
+    for n in names:
+        p = have[n]
+        mu, w = p["energy"]["value"], p["width"]["value"]
+        g, gm, gw = _gauss(E + shift, mu, w)
+        for kind, dvec in (("dh", g), ("dmu", gm), ("dw", gw)):
+            dd = dvec.copy()
+            dd[0] = dd[-1] = 0.0
+            comps[coef_key(kind, n)] = (M[:, 1:-1] @ dd[1:-1], dd)
+    log(f"[optics] {layer}: KK tables for {len(names)} peaks on {E.size} nodes "
+        f"({E[0]:g}–{E[-1]:g} eV) from the response matrix (no kkcalc transforms)")
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    np.savez(cache, keys=np.array(list(comps)),
+             **{k + "_re": v[0] for k, v in comps.items()},
+             **{k + "_im": v[1] for k, v in comps.items()})
+    return comps
+
+
 def component_tables(project, recipe, layer, energies=None, log=print):
     """
     Tables and coefficient specs of one optics layer.
@@ -244,6 +275,9 @@ def component_tables(project, recipe, layer, energies=None, log=print):
         else:
             f, d = pk["kk"]["formula"], pk["kk"]["density"]
             win = [E[0], E[-1]]
+            comps = _fast_components(project, E, f, win, names, have, shift, log, layer, cache)
+        if comps is None:
+            # per-table kkcalc transforms (stock kkcalc, or the fast response failed)
             # kkcalc's BLAS calls otherwise grab every core (user's 50 % CPU rule)
             _limit = _single_thread()
             x_seed = np.maximum(np.interp(E, base[:, 0], base[:, 2]), 1e-3)
