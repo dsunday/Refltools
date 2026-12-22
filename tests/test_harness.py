@@ -1982,6 +1982,52 @@ def test_optics_effective_peaks_and_escan_guard():
     p.remove_model("OE")
 
 
+def test_escan_kk_response_fast_matches_per_node():
+    """Fast KK response (kkcalc fork's grid-only matrix + cached per-formula offsets) reproduces the per-node
+    transform path; a second density needs no kkcalc transform; legacy mode and fallbacks still work."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import rsoxr_harness.escan as X
+    rng = np.random.default_rng(0)
+    inner = np.unique(np.round(np.sort(rng.uniform(266.0, 324.0, 60)), 3))
+    E = np.concatenate([[260.0], inner, [330.0]])
+    win = [260.0, 330.0]
+    x_seed = 0.5 + np.exp(-((E - 285.0) / 3.0) ** 2)
+    orig, calls = X._kk_call, {"n": 0}
+
+    def counted(a):
+        calls["n"] += 1
+        return orig(a)
+    X._kk_call = counted
+    tmp = tempfile.mkdtemp()
+    old_env = os.environ.get("REFLTOOLS_KK_RESPONSE")
+    try:
+        got = {}
+        for rho in (1.05, 1.4):
+            calls["n"] = 0
+            out, path = X.kk_response(tmp, E, x_seed, "C8H8", rho, win, log=lambda *_: None)
+            got[rho] = (out, calls["n"])
+            assert os.path.exists(path)
+        assert got[1.05][1] == 4 and got[1.4][1] == 0, (got[1.05][1], got[1.4][1])   # offsets cached per formula+grid
+        assert len([f for f in os.listdir(tmp) if f.startswith("kkgrid_")]) == 1
+        os.environ["REFLTOOLS_KK_RESPONSE"] = "legacy"
+        for rho in (1.05, 1.4):
+            leg, _ = X.kk_response(tempfile.mkdtemp(), E, x_seed, "C8H8", rho, win, workers=2, log=lambda *_: None)
+            for k in ("x0", "s0", "i0", "M", "N"):
+                d = np.abs(got[rho][0][k] - leg[k]).max()
+                assert d < 2e-8, (rho, k, d)
+    finally:
+        X._kk_call = orig
+        if old_env is None:
+            os.environ.pop("REFLTOOLS_KK_RESPONSE", None)
+        else:
+            os.environ["REFLTOOLS_KK_RESPONSE"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _run_all():
     tests = [(n, f) for n, f in globals().items()
              if n.startswith("test_") and callable(f)]
