@@ -1114,10 +1114,17 @@ def run(project, name, start="last", max_nfev=None, workers=8, log=print, simula
         prev = _load_result(start)
     pr = Problem(project, spec, log=log, workers=workers, start=prev)
     p0, lb, ub = pr.seed_vector()
-    from .lm import hoisted
-    res_j = jax.jit(pr.residual)                  # trf solver only (lazy: compiled on first call)
-    jac_j = jax.jit(_chunked_jacfwd(pr.residual, pr.NP))
-    r0 = np.asarray(hoisted(pr.residual, jnp.asarray(p0)))
+    from .lm import hoisted, hoisted_callable
+    p0j = jnp.asarray(p0)
+    # constants passed as arguments → the compiled residual/Jacobian come from the persistent cache across processes
+    res_j = hoisted_callable(pr.residual, p0j)
+    _jc = []
+
+    def jac_j(x):                                   # trf solver only: traced/compiled on first use
+        if not _jc:
+            _jc.append(hoisted_callable(_chunked_jacfwd(pr.residual, pr.NP), p0j))
+        return _jc[0](x)
+    r0 = np.asarray(res_j(p0j))
     n_data = sum(s[0].size for s in pr.scans) + (int(pr.FITa.sum()) if pr.angle else 0)
     log(f"[escan] {name}: {pr.NP} parameters, {n_data} data points, KK grid {pr.E.size} nodes "
         f"({pr.E[0]:g}–{pr.E[-1]:g} eV); start cost {0.5 * np.sum(r0 ** 2):.1f} "

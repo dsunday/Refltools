@@ -262,3 +262,22 @@ def hoisted(fn, *args):
 
     flat = run(consts, jax.tree_util.tree_leaves(args))
     return jax.tree_util.tree_unflatten(out_tree, flat)
+
+
+def hoisted_callable(fn, example):
+    """``x -> fn(x)`` as a jitted function whose closed-over arrays are explicit arguments (like :func:`hoisted`, but
+    reusable for many calls): traced once from ``example``, compiled lazily on the first call and served from the
+    persistent cache in any later process / for any later data of the same shapes."""
+    enable_compile_cache()
+    cj, out_shape = jax.make_jaxpr(fn, return_shape=True)(example)
+    consts = [jnp.asarray(c) for c in cj.consts]
+    out_tree = jax.tree_util.tree_structure(out_shape)
+    jaxpr = cj.jaxpr
+
+    @jax.jit
+    def run(consts, x):
+        return jax_eval_jaxpr(jaxpr, consts, x)
+
+    def call(x):
+        return jax.tree_util.tree_unflatten(out_tree, run(consts, x))
+    return call
