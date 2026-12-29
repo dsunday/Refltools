@@ -408,21 +408,105 @@ def _fast_components(project, E, formula, window, names, have, shift, log, layer
     return comps
 
 
+_HENKE_CACHE = {}
+
+
+def _f2(Z, E):
+    import kkcalc.data as kd
+    tE, co = kd.calculate_asf([[Z, 1.0]])
+    i = np.clip(np.searchsorted(tE, np.asarray(E, float), side="right") - 1, 0, len(tE) - 2)
+    return np.array([float(np.ravel(kd.coeffs_to_ASF(float(e), co[j]))[0]) for e, j in zip(np.atleast_1d(E), np.atleast_1d(i))])
+
+
+def _carbon_k_edge():
+    """Energy of the carbon K-edge step in the tabulated f₂ (largest jump between 282 and 288 eV)."""
+    Ef = np.arange(282.0, 288.0, 0.01)
+    f = _f2(6, Ef)
+    return float(Ef[int(np.argmax(np.diff(f))) + 1])
+
+
+def henke_isld(formula, E):
+    """Tabulated (Henke) absorption of a formula per unit density, in SLD units (1e-6 Å⁻² per g/cm³):
+    → (T(E), T_pre(E)); T_pre is T with the carbon K shell extrapolated across the edge (log-log fit of the carbon f₂ over
+    240–283 eV), i.e. the absorption without the carbon 1s ionisation step.  Needs the kkcalc fork's data module."""
+    import kkcalc.data as kd
+    E = np.asarray(E, float)
+    key = (formula, E.tobytes())
+    hit = _HENKE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    st = kd.ParseChemicalFormula(formula)
+    mass = kd.calculate_FormulaMass(st)
+    k = 6.02214076e23 / mass * 1e-24 * 2.8179403262e-5 * 1e6          # N_A/M · (cm³→Å³) · r_e · (→1e-6)
+    tot = np.zeros_like(E)
+    pre = np.zeros_like(E)
+    for Z, n in st:
+        Z = int(Z)
+        f = n * _f2(Z, E)
+        tot += f
+        if Z == 6:
+            Ek = _carbon_k_edge()
+            Ef = np.arange(240.0, Ek - 1.0, 1.0)
+            pw = np.polyfit(np.log(Ef), np.log(np.maximum(_f2(6, Ef), 1e-12)), 1)[0]      # log-log slope below the edge
+            below = float(_f2(6, [Ek - 0.01])[0])
+            ext = n * below * (E / (Ek - 0.01)) ** pw
+            pre += np.where(E < Ek, f, ext)
+        else:
+            pre += f
+    out = (k * tot, k * pre)
+    if len(_HENKE_CACHE) > 64:
+        _HENKE_CACHE.clear()
+    _HENKE_CACHE[key] = out
+    return out
+
+
+def carbon_ratio(pk):
+    """r_C = (ρ·n_C/M)/(ρ₀·n_C0/M₀): carbon atom density of the layer's composition relative to the composition the peak
+    model was normalised to (peaks.kk_ref); 1 unless reference == 'composition'."""
+    if pk.get("reference") != "composition":
+        return 1.0
+    import kkcalc.data as kd
+
+    def nc(c):
+        st = kd.ParseChemicalFormula(c["formula"])
+        return c["density"] * sum(n for Z, n in st if int(Z) == 6) / kd.calculate_FormulaMass(st)
+    return nc(pk["kk"]) / nc(pk["kk_ref"])
+
+
 def model_reference(project, pk, Ed, log=print):
     """Reference table [E, Re, Im] of an optics layer whose reference IS the building block (peaks.reference='model'):
     isld(E) = the peak model (edges, baseline, peaks; E_model = E + shift) on the optics KK grid with the end nodes set to
     the formula's tabulated tails ∝ density; sld = density·a(E) + M_int·isld_int (grid response matrix + formula offsets,
-    the escan convention).  Changing kk formula / density changes the optical constants (composition iteration)."""
+    the escan convention).  Changing kk formula / density changes the optical constants (composition iteration).
+    reference == 'composition': the baseline and edge step are replaced by the formula's tabulated absorption (see
+    `henke_isld`), the model's edge location / width shaping the step and the peaks scaled by `carbon_ratio`."""
     from . import nexafs as NX
     from .kkresponse import response_arrays
     m, shift0 = _peak_model(project, pk)
     shift = shift0 + pk["shift"]
     E = kk_grid(Ed, pk["window"], pk["step"])
-    x = np.maximum(NX.evaluate(m, E + shift), 1e-3)
     f, d = pk["kk"]["formula"], pk["kk"]["density"]
+    if pk.get("reference") == "composition":
+        _tot, comp = NX.evaluate(m, E + shift, components=True)
+        T, Tp = henke_isld(f, E)
+        if len(m["edges"]) != 1:
+            raise ValueError("reference='composition' needs a peak model with exactly one edge")
+        ed = m["edges"][0]
+        S = 0.5 * (1.0 + _erf((E + shift - ed["location"]["value"]) * 2 * np.log(2) / ed["width"]["value"]))
+        rc = carbon_ratio(pk)
+        peaks = sum((v for k, v in comp.items() if any(k == p["name"] for p in m["peaks"])), np.zeros_like(E))
+        x = np.maximum(d * (Tp + (T - Tp) * S) + rc * peaks, 1e-3)
+        log(f"[optics] composition-derived levels: r_C = {rc:.4f}, pre-edge isld(E[0]) = {x[0]:.3f}, post-edge = {x[-1]:.3f}")
+    else:
+        x = np.maximum(NX.evaluate(m, E + shift), 1e-3)
     arr, info = response_arrays(os.path.join(project.path, "optics"), E, x, f, d, [E[0], E[-1]])
     log(f"[optics] reference = building block {pk.get('model') or pk.get('fit')} ({f} @ {d:g}): {info}")
     return np.column_stack([E, arr["s0"], arr["i0"]])
+
+
+def _erf(x):
+    from scipy.special import erf
+    return erf(x)
 
 
 def component_tables(project, recipe, layer, energies=None, log=print):
@@ -441,7 +525,7 @@ def component_tables(project, recipe, layer, energies=None, log=print):
     Ed = sorted(set(float(e) for e in (project.energies if energies is None else energies))
                 | set(float(e) for e in project.energies))
     base = project.material_array(l.material)[:, :3]
-    if o.get("peaks") and o["peaks"].get("reference") == "model":
+    if o.get("peaks") and o["peaks"].get("reference") in ("model", "composition"):
         base = model_reference(project, o["peaks"], Ed, log=log)
     tables, specs = [], {}
 
@@ -473,13 +557,14 @@ def component_tables(project, recipe, layer, energies=None, log=print):
             M, _ = grid_matrix(os.path.join(project.path, "optics"), E, pk["kk"]["formula"], [E[0], E[-1]])
         except ImportError:
             raise ValueError(f"layer {layer}: optics.peaks.exact needs the kkcalc fork (grid response matrix)") from None
+        rc = carbon_ratio(pk)                                      # 1 unless reference == 'composition'
         pl = [{"name": n, "mu": float(have[n]["energy"]["value"]), "w": float(have[n]["width"]["value"]),
-               "h": float(have[n]["height"]["value"])} for n in names]
+               "h": float(have[n]["height"]["value"]) * rc} for n in names]
         exact = ExactOptics(E, M[:, 1:-1], pl, shift, base,
                             [(mm["name"], project.material_array(mm["material"])[:, :3]) for mm in o["mix"]],
                             o["shared"], keys=[], fixed={})
         for n in names:
-            h, w = have[n]["height"]["value"], have[n]["width"]["value"]
+            h, w = have[n]["height"]["value"] * rc, have[n]["width"]["value"]
             hf, pf, wf = (_per_peak(pk[k], n) for k in ("height", "pos_flex", "fwhm_flex"))
             hmax = h * (1.0 + hf)
             for kind, rng in (("dh", hf * h), ("pos", pf), ("fw", wf * w)):
@@ -628,7 +713,7 @@ def effective_peaks(project, recipe, values):
         rows = {}
         for n in names:
             p = have[n]
-            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"]
+            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"] * carbon_ratio(pk)
             g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, n)}", 0.0))
             heff = c0 * h + g("dh")
             pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)

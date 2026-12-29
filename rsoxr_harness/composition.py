@@ -26,8 +26,9 @@ import numpy as np
 def _layer_peaks(recipe, layer):
     l = recipe.layer(layer)
     pk = l.optics and l.optics.get("peaks")
-    if not pk or pk.get("reference") != "model":
-        raise ValueError(f"layer '{layer}' needs optics.peaks.reference='model' (the composition changes the reference)")
+    if not pk or pk.get("reference") not in ("model", "composition"):
+        raise ValueError(f"layer '{layer}' needs optics.peaks.reference='model' or 'composition' "
+                         "(the composition changes the reference)")
     return pk
 
 

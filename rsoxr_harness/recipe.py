@@ -102,6 +102,13 @@ def normalize_optics(o):
                          block (peak model + edge + baseline, shifted) with the KK real part and tails from kk formula/density
                          (grid response matrix + formula offsets, escan convention: isld end nodes ∝ density) — so the
                          composition (kk formula / density) changes the optical constants and can be iterated,
+                "reference": "composition": like "model", but the pre-/post-edge LEVELS come from the formula too:
+                         isld = ρ·[T_pre(E) + (T(E) − T_pre(E))·S(E)] + r_C·(peaks), T = tabulated (Henke) ρ-normalised
+                         absorption of the kk formula, T_pre = the same with the carbon K shell extrapolated across the edge,
+                         S = the model's edge step (location/width), peaks scaled by r_C = (ρ·n_C/M)/(ρ₀·n_C0/M₀) relative to
+                         "kk_ref" {"formula","density"} = the composition the peak model was normalised to (required; exact
+                         peaks only).  Density and stoichiometry then move the pre-/post-edge isld and the real part;
+                         use it as stage 2 after an assumed-composition (reference="model") fit,
                 "exact": False (default) = first-order position / FWHM terms (coefficients dmu = height·shift, dw);
                          True = exact Gaussian peaks, nonlinear: coefficients pos:<peak> (shift, ± pos_flex eV) and
                          fw:<peak> (FWHM change, ± fwhm_flex·FWHM; fraction < 1), dh:<peak> as above — no tangent
@@ -131,7 +138,7 @@ def normalize_optics(o):
     if pk:
         pk = dict(pk)
         bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
-                         "fwhm_flex", "window", "step", "exact", "reference"}
+                         "fwhm_flex", "window", "step", "exact", "reference", "kk_ref"}
         if bad:
             raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
         if ("model" in pk) == ("fit" in pk):
@@ -142,12 +149,23 @@ def normalize_optics(o):
                              "(tails of the KK transform)")
         pk["kk"] = {"formula": str(kk["formula"]), "density": float(kk["density"])}
         pk["shift"] = float(pk.get("shift", 0.0))
-        if pk.get("reference") not in (None, "table", "model"):
-            raise ValueError("optics.peaks reference must be 'table' (the layer's material table, default) or 'model'")
-        if pk.get("reference") == "model":        # only stored when set (hash stability)
-            pk["reference"] = "model"
+        if pk.get("reference") not in (None, "table", "model", "composition"):
+            raise ValueError("optics.peaks reference must be 'table' (the layer's material table, default), 'model' "
+                             "or 'composition'")
+        if pk.get("reference") in ("model", "composition"):   # only stored when set (hash stability)
+            pk["reference"] = pk["reference"]
         else:
             pk.pop("reference", None)
+        if pk.get("reference") == "composition":
+            kr = pk.get("kk_ref") or {}
+            if not {"formula", "density"} <= set(kr):
+                raise ValueError("optics.peaks reference='composition' needs kk_ref={'formula','density'} (the composition "
+                                 "the peak model was normalised to)")
+            if not pk.get("exact"):
+                raise ValueError("optics.peaks reference='composition' needs exact=True")
+            pk["kk_ref"] = {"formula": str(kr["formula"]), "density": float(kr["density"])}
+        else:
+            pk.pop("kk_ref", None)
         if pk.get("exact"):                       # only stored when set: recipes without it keep their physics hash
             pk["exact"] = True
         else:
@@ -971,7 +989,8 @@ def _fmt_optics(l):
                      f"{fl or 'no free terms'}"
                      + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "")
                      + ("; exact nonlinear peaks" if pk.get("exact") else "")
-                     + ("; reference = building block itself" if pk.get("reference") == "model" else "") + ")")
+                     + ("; reference = building block itself" if pk.get("reference") == "model" else "")
+                     + ("; reference = building block with composition-derived levels" if pk.get("reference") == "composition" else "") + ")")
     parts.append("coefficients " + ("shared across energies (global fit)" if o["shared"]
                                     else "per energy"))
     return "; ".join(parts)

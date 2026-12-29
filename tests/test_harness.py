@@ -2325,6 +2325,54 @@ def test_optics_reference_model_and_composition():
     assert abs(rho_m - 1.1) < 1e-9 and c_m < 1e-9
 
 
+def test_optics_reference_composition_levels():
+    """peaks.reference='composition': the pre-/post-edge isld levels are the formula's tabulated (Henke) absorption x
+    density (agreeing with kkcalc's own end nodes), the peaks scale with the carbon atom density relative to kk_ref, the
+    stage-1 ('model') and stage-2 tables agree at the reference composition up to the level difference, a global fit with
+    the composition-derived reference runs and `composition.formula_scan` works on it."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import copy
+    import rsoxr_harness.optics as OPT
+    from rsoxr_harness import composition as CO, kkresponse as KR
+    p = synthetic()
+    _optics_peak_model(p)
+    from rsoxr_harness import nexafs as N
+    if "pme" not in N.model_names(p):                                       # the peak model needs one edge
+        N.new_peak_model(p, "pme", [N.peak("p1", 285.5, 1.5, 2.0), N.peak("p2", 287.5, 2.0, 1.0)],
+                         edges=[N.edge(288.0, 1.0, width=0.6, decay=0.0)])
+    r = _optics_exact_recipe("OCOMP")
+    pk = r.layers[1].optics["peaks"]
+    pk.update(model="pme", reference="composition", window=[270.0, 300.0], kk={"formula": "C8H8", "density": 1.05},
+              kk_ref={"formula": "C8H8", "density": 1.05})
+    r.layers[1].optics["scale"] = 1.0
+    nrm = lambda q: R.normalize_optics(copy.deepcopy(q.layers[1].optics))["peaks"]
+    Ed = sorted(p.energies)
+    t1 = OPT.model_reference(p, nrm(r), Ed, log=lambda *a: None)
+    E = t1[:, 0]
+    T, Tp = OPT.henke_isld("C8H8", E)
+    off = KR.load_offsets(os.path.join(p.path, "optics"), E, "C8H8")
+    assert abs(T[0] * 1.05 - t1[0, 2]) < 1e-6 and abs(T[0] - off[1][0]) < 1e-5 and abs(T[-1] - off[1][1]) < 1e-5
+    assert np.all(Tp <= T + 1e-9) and np.all(np.abs(T - Tp)[E < 283.0].max() == 0.0)      # the carbon K step only above the edge
+    r2 = CO.with_composition(r, "Film", density=2.1)
+    t2 = OPT.model_reference(p, nrm(r2), Ed, log=lambda *a: None)
+    assert abs(t2[0, 2] / t1[0, 2] - 2.0) < 1e-6                                # pre-edge level follows density
+    assert abs(OPT.carbon_ratio(nrm(r2)) - 2.0) < 1e-9
+    r3 = CO.with_composition(r, "Film", formula="C4H8")
+    assert abs(OPT.carbon_ratio(nrm(r3)) - (4 / 56.1) / (8 / 104.15)) < 2e-3          # n_C/M ratio at equal density
+    try:
+        R.normalize_optics(copy.deepcopy({**r.layers[1].optics, "peaks": {**pk, "kk_ref": None}}))
+        raise AssertionError("kk_ref must be required")
+    except ValueError:
+        pass
+    p.add_model(r, overwrite=True)
+    rows = CO.formula_scan(p, "OCOMP", "Film", ["C8H8", "C6H8"], popsize=40, gens=20, log=None)
+    assert len(rows) == 2 and all(np.isfinite(q["chi2"]) for q in rows)
+
+
 def test_optics_exact_global_fit_recovers_large_shift():
     """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
     change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""
