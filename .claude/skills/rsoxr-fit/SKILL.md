@@ -150,6 +150,10 @@ LayerSpec("TopLayer", "TopRef", 30, 4, (20, 40, True), (1, 8, True), optics={
   `derive_composition_model(...)` then a normal `run fit`. Density, heights and `c:scale` are partly degenerate; carbon-only
   stoichiometry is weakly determined (Brewer4: formula scan flat to 0.3 %, density moves 330 eV vs 270/282 eV). Test
   `test_optics_reference_model_and_composition`.
+  **Stage 2 (`reference="composition"` + `kk_ref`, exact peaks only):** pre-/post-edge isld = ρ·Henke absorption of the formula
+  (C K step shaped by the peak model's edge location/width), peaks scaled by carbon atom density vs `kk_ref`; density and
+  stoichiometry then move the pre/post-edge levels (Si ≈ 80 % of the 270 eV level). Fix `c:scale` = 1. Test
+  `test_optics_reference_composition_levels`. Brewer4 example: `Harness_Brewer4_BuildingBlock/scripts/08–10`.
 - Density × heights is bilinear and not supported: `scale` multiplies the reference table, the
   `dh` terms are absolute isld units. Blend: a·A + b·B (report ρ = a+b, φ = a/(a+b)).
 - The job prints the effective peaks after the fit (height ref→fit, shift, ΔFWHM, flags
