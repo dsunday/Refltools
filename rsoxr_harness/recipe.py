@@ -98,6 +98,10 @@ def normalize_optics(o):
                 "height": ± fraction of each peak's height (float | {peak: frac}) → coefficient dh:<peak>,
                 "pos_flex": ± eV of peak position  (float | {peak: eV})  → dmu:<peak>,
                 "fwhm_flex": ± fraction of FWHM (float | {peak: frac})   → dw:<peak>,
+                "reference": "table" (default: the layer's material table) | "model": the reference spectrum IS the building
+                         block (peak model + edge + baseline, shifted) with the KK real part and tails from kk formula/density
+                         (grid response matrix + formula offsets, escan convention: isld end nodes ∝ density) — so the
+                         composition (kk formula / density) changes the optical constants and can be iterated,
                 "exact": False (default) = first-order position / FWHM terms (coefficients dmu = height·shift, dw);
                          True = exact Gaussian peaks, nonlinear: coefficients pos:<peak> (shift, ± pos_flex eV) and
                          fw:<peak> (FWHM change, ± fwhm_flex·FWHM; fraction < 1), dh:<peak> as above — no tangent
@@ -127,7 +131,7 @@ def normalize_optics(o):
     if pk:
         pk = dict(pk)
         bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
-                         "fwhm_flex", "window", "step", "exact"}
+                         "fwhm_flex", "window", "step", "exact", "reference"}
         if bad:
             raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
         if ("model" in pk) == ("fit" in pk):
@@ -138,6 +142,12 @@ def normalize_optics(o):
                              "(tails of the KK transform)")
         pk["kk"] = {"formula": str(kk["formula"]), "density": float(kk["density"])}
         pk["shift"] = float(pk.get("shift", 0.0))
+        if pk.get("reference") not in (None, "table", "model"):
+            raise ValueError("optics.peaks reference must be 'table' (the layer's material table, default) or 'model'")
+        if pk.get("reference") == "model":        # only stored when set (hash stability)
+            pk["reference"] = "model"
+        else:
+            pk.pop("reference", None)
         if pk.get("exact"):                       # only stored when set: recipes without it keep their physics hash
             pk["exact"] = True
         else:
@@ -960,7 +970,8 @@ def _fmt_optics(l):
         parts.append(f"+ building block {src} ({pk['kk']['formula']} @ {pk['kk']['density']:g}; "
                      f"{fl or 'no free terms'}"
                      + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "")
-                     + ("; exact nonlinear peaks" if pk.get("exact") else "") + ")")
+                     + ("; exact nonlinear peaks" if pk.get("exact") else "")
+                     + ("; reference = building block itself" if pk.get("reference") == "model" else "") + ")")
     parts.append("coefficients " + ("shared across energies (global fit)" if o["shared"]
                                     else "per energy"))
     return "; ".join(parts)

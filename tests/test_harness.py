@@ -2288,6 +2288,43 @@ def test_optics_global_fit_recovers_truth():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_optics_reference_model_and_composition():
+    """peaks.reference='model': the layer's reference spectrum is the building block itself; isld = peak model at E+shift
+    on the KK grid, tails and real part follow the kk formula / density (density rescales both end nodes and the real
+    offset), and rsoxr_harness.composition re-fits at other densities / formulas, warm-started, without saving."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import copy
+    import rsoxr_harness.optics as OPT
+    from rsoxr_harness import composition as CO, nexafs as N
+    p = synthetic()
+    _optics_peak_model(p)
+    r = _optics_exact_recipe("OREF")
+    r.layers[1].optics["peaks"].update(reference="model", window=[270.0, 300.0])
+    assert R.normalize_optics(copy.deepcopy(r.layers[1].optics))["peaks"]["reference"] == "model"
+    assert "reference" not in _optics_exact_recipe("OREF2").layers[1].optics["peaks"]       # recipe hash stays stable
+    pk = r.layers[1].optics["peaks"]
+    Ed = sorted(p.energies)
+    t1 = OPT.model_reference(p, R.normalize_optics(copy.deepcopy(r.layers[1].optics))["peaks"], Ed, log=lambda *a: None)
+    m, sh = OPT._peak_model(p, pk)
+    mid = (t1[:, 0] > 272) & (t1[:, 0] < 298)
+    want = np.maximum(N.evaluate(m, t1[:, 0] + sh + pk.get("shift", 0.0)), 1e-3)
+    assert np.allclose(t1[mid, 2][1:-1], want[mid][1:-1], atol=1e-6), "isld must equal the peak model inside the grid"
+    r2 = CO.with_composition(r, "Film", density=2.1)
+    t2 = OPT.model_reference(p, R.normalize_optics(copy.deepcopy(r2.layers[1].optics))["peaks"], Ed, log=lambda *a: None)
+    assert abs(t2[0, 2] / t1[0, 2] - 2.1 / 1.05) < 1e-6 and abs(t2[-1, 2] / t1[-1, 2] - 2.1 / 1.05) < 1e-6
+    assert not np.allclose(t1[:, 1], t2[:, 1]), "real part must follow the density"
+    p.add_model(r, overwrite=True)
+    x, c, info = CO.fit_recipe(p, r, popsize=40, gens=30, seed=1)
+    rows = CO.density_profile(p, "OREF", "Film", [1.0, 1.05, 1.1], x_start=x, popsize=40, gens=30, log=None)
+    assert [q["rho"] for q in rows] == [1.0, 1.05, 1.1] and all(np.isfinite(q["chi2"]) for q in rows)
+    rho_m, c_m, c2 = CO.parabola_min([1.0, 1.05, 1.1, 1.15, 1.2], [4.0, 1.0, 0.0, 1.0, 4.0])
+    assert abs(rho_m - 1.1) < 1e-9 and c_m < 1e-9
+
+
 def test_optics_exact_global_fit_recovers_large_shift():
     """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
     change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""

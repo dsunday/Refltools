@@ -142,6 +142,14 @@ LayerSpec("TopLayer", "TopRef", 30, 4, (20, 40, True), (1, 8, True), optics={
   global fits only: NUTS / JAXNS refuse exact layers (clear error); escan still refuses optics layers. `show` prints the
   effective peaks (height, shift, FWHM). Device evaluation = `optics.ExactOptics.eval_jax`, refnx reference = `ExactSLD`
   constraint (the two agree to 1e-10; test `test_optics_exact_peaks`).
+- **Reference = the building block (`peaks.reference="model"`, 2026-12-29):** the layer's reference spectrum IS the peak model
+  (edge + baseline + peaks at E+shift) on the KK grid (`window`); the real part and tails follow `kk` formula / density
+  (`optics.model_reference`; escan convention: end nodes = ρ·tabulated). Use it when composition should be iterated. Default
+  workflow = assumed formula/density first, then `rsoxr_harness.composition`: `density_profile(p, model, layer, rhos, ...)`
+  (global refit per ρ, warm-started, nothing saved), `parabola_min`, `formula_scan(...)` (one candidate formula at a time),
+  `derive_composition_model(...)` then a normal `run fit`. Density, heights and `c:scale` are partly degenerate; carbon-only
+  stoichiometry is weakly determined (Brewer4: formula scan flat to 0.3 %, density moves 330 eV vs 270/282 eV). Test
+  `test_optics_reference_model_and_composition`.
 - Density × heights is bilinear and not supported: `scale` multiplies the reference table, the
   `dh` terms are absolute isld units. Blend: a·A + b·B (report ρ = a+b, φ = a/(a+b)).
 - The job prints the effective peaks after the fit (height ref→fit, shift, ΔFWHM, flags

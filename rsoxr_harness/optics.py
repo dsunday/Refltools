@@ -408,6 +408,23 @@ def _fast_components(project, E, formula, window, names, have, shift, log, layer
     return comps
 
 
+def model_reference(project, pk, Ed, log=print):
+    """Reference table [E, Re, Im] of an optics layer whose reference IS the building block (peaks.reference='model'):
+    isld(E) = the peak model (edges, baseline, peaks; E_model = E + shift) on the optics KK grid with the end nodes set to
+    the formula's tabulated tails ∝ density; sld = density·a(E) + M_int·isld_int (grid response matrix + formula offsets,
+    the escan convention).  Changing kk formula / density changes the optical constants (composition iteration)."""
+    from . import nexafs as NX
+    from .kkresponse import response_arrays
+    m, shift0 = _peak_model(project, pk)
+    shift = shift0 + pk["shift"]
+    E = kk_grid(Ed, pk["window"], pk["step"])
+    x = np.maximum(NX.evaluate(m, E + shift), 1e-3)
+    f, d = pk["kk"]["formula"], pk["kk"]["density"]
+    arr, info = response_arrays(os.path.join(project.path, "optics"), E, x, f, d, [E[0], E[-1]])
+    log(f"[optics] reference = building block {pk.get('model') or pk.get('fit')} ({f} @ {d:g}): {info}")
+    return np.column_stack([E, arr["s0"], arr["i0"]])
+
+
 def component_tables(project, recipe, layer, energies=None, log=print):
     """
     Tables and coefficient specs of one optics layer.
@@ -424,6 +441,8 @@ def component_tables(project, recipe, layer, energies=None, log=print):
     Ed = sorted(set(float(e) for e in (project.energies if energies is None else energies))
                 | set(float(e) for e in project.energies))
     base = project.material_array(l.material)[:, :3]
+    if o.get("peaks") and o["peaks"].get("reference") == "model":
+        base = model_reference(project, o["peaks"], Ed, log=log)
     tables, specs = [], {}
 
     def add(key, tab, spec):
