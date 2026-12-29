@@ -133,6 +133,15 @@ LayerSpec("TopLayer", "TopRef", 30, 4, (20, 40, True), (1, 8, True), optics={
   shifts: the build logs a warning when the error at the flex limits is > 5 % of the peak height
   (1.5 eV peak ±0.2 eV ≈ 5 %). Edge step / baseline come from the reference table (not
   re-fitted). Peak position/width/shift beyond the flex → refit the peak model, don't widen the flex.
+- **Exact peaks (2026-12-29):** add `"exact": True` to `peaks` for NONLINEAR peaks: coefficients `dh:<peak>` (height change),
+  `pos:<peak>` (shift in eV, ± `pos_flex`) and `fw:<peak>` (FWHM change, ± `fwhm_flex`·FWHM, fraction < 1) enter the exact
+  Gaussian, KK real part from the grid response matrix (`SLD_re = c0·ref + M_int·pert`, pert = (c0·h+dh)·G(μ+pos, w+fw) − c0·h·G(μ, w)).
+  No tangent error → use it when a peak shifts / broadens by a sizeable fraction of its FWHM; it reduces to the first-order model
+  at small pos/fw. Needs the kkcalc fork. Works in global (shared) and per-energy (`shared=False`) fits and in stacks mixing
+  exact layers, first-order layers and ordinary per-energy-SLD layers (each optics layer has its own building block). CMA-ES /
+  global fits only: NUTS / JAXNS refuse exact layers (clear error); escan still refuses optics layers. `show` prints the
+  effective peaks (height, shift, FWHM). Device evaluation = `optics.ExactOptics.eval_jax`, refnx reference = `ExactSLD`
+  constraint (the two agree to 1e-10; test `test_optics_exact_peaks`).
 - Density × heights is bilinear and not supported: `scale` multiplies the reference table, the
   `dh` terms are absolute isld units. Blend: a·A + b·B (report ρ = a+b, φ = a/(a+b)).
 - The job prints the effective peaks after the fit (height ref→fit, shift, ΔFWHM, flags

@@ -98,6 +98,10 @@ def normalize_optics(o):
                 "height": ± fraction of each peak's height (float | {peak: frac}) → coefficient dh:<peak>,
                 "pos_flex": ± eV of peak position  (float | {peak: eV})  → dmu:<peak>,
                 "fwhm_flex": ± fraction of FWHM (float | {peak: frac})   → dw:<peak>,
+                "exact": False (default) = first-order position / FWHM terms (coefficients dmu = height·shift, dw);
+                         True = exact Gaussian peaks, nonlinear: coefficients pos:<peak> (shift, ± pos_flex eV) and
+                         fw:<peak> (FWHM change, ± fwhm_flex·FWHM; fraction < 1), dh:<peak> as above — no tangent
+                         approximation, any flex.  Needs the kkcalc fork (response matrix).
                 "window": [lo, hi] | None, "step": fine-grid step (eV, default 0.1)}
     coefficient = number (fixed) | (lo, hi, start[, vary]).
     """
@@ -123,7 +127,7 @@ def normalize_optics(o):
     if pk:
         pk = dict(pk)
         bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
-                         "fwhm_flex", "window", "step"}
+                         "fwhm_flex", "window", "step", "exact"}
         if bad:
             raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
         if ("model" in pk) == ("fit" in pk):
@@ -134,6 +138,10 @@ def normalize_optics(o):
                              "(tails of the KK transform)")
         pk["kk"] = {"formula": str(kk["formula"]), "density": float(kk["density"])}
         pk["shift"] = float(pk.get("shift", 0.0))
+        if pk.get("exact"):                       # only stored when set: recipes without it keep their physics hash
+            pk["exact"] = True
+        else:
+            pk.pop("exact", None)
         pk["step"] = float(pk.get("step", 0.1))
         pk["which"] = list(pk["which"]) if pk.get("which") else None
         for k in ("height", "pos_flex", "fwhm_flex"):
@@ -143,6 +151,10 @@ def normalize_optics(o):
             pk["window"] = [float(pk["window"][0]), float(pk["window"][1])]
         else:
             pk["window"] = None
+        if pk.get("exact"):
+            wf = pk["fwhm_flex"]
+            if any(v >= 1.0 for v in (wf.values() if isinstance(wf, dict) else [wf])):
+                raise ValueError("optics.peaks exact: fwhm_flex must be < 1 (the width stays positive)")
         out["peaks"] = pk
     else:
         out["peaks"] = None
@@ -947,7 +959,8 @@ def _fmt_optics(l):
         fl = ", ".join(f"{k}={pk[k]}" for k in ("height", "pos_flex", "fwhm_flex") if pk[k])
         parts.append(f"+ building block {src} ({pk['kk']['formula']} @ {pk['kk']['density']:g}; "
                      f"{fl or 'no free terms'}"
-                     + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "") + ")")
+                     + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "")
+                     + ("; exact nonlinear peaks" if pk.get("exact") else "") + ")")
     parts.append("coefficients " + ("shared across energies (global fit)" if o["shared"]
                                     else "per energy"))
     return "; ".join(parts)

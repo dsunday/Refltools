@@ -457,9 +457,22 @@ def get_slabs_scale_bkg(objective):
     return slabs, float(objective.model.scale.value), float(objective.model.bkg.value)
 
 
-def _build_param_map(obj, free_params):
+def _exact_rows(obj):
+    """{slab row: component} of the structure's exact-optics layers (rsoxr_harness.optics.ExactCombSlab)."""
+    st = obj.model.structure
+    comps = [c for c in st if getattr(c, "exact_optics", None) is not None]
+    if not comps:
+        return {}
+    if st.slabs().shape[0] != len(st):
+        raise NotImplementedError("exact optics layers need a structure of plain slabs (one slab row per component)")
+    return {i: c for i, c in enumerate(st) if getattr(c, "exact_optics", None) is not None}
+
+
+def _build_param_map(obj, free_params, allow_exact=False):
     """
     Build a mapping from free-parameter index to slab/scale/bkg position.
+    Layers with exact (nonlinear) optics have no linear map for their SLD cells: only ModelsBatchBuilder supports
+    them (allow_exact=True; it evaluates the optics itself), the other callers refuse.
 
     Perturbs each free parameter by a small amount and observes which entries
     of the slab matrix, scale, or bkg change. Works for any refnx model,
@@ -481,6 +494,10 @@ def _build_param_map(obj, free_params):
         to slab_value = param_value as before.
     """
     base_slabs, base_scale, base_bkg = get_slabs_scale_bkg(obj)
+    exact_rows = _exact_rows(obj)
+    if exact_rows and not allow_exact:
+        raise NotImplementedError("this objective has exact (nonlinear) building-block optics, which only "
+                                  "ModelsBatchBuilder (CMA-ES / global fits) supports — not the NUTS / JAXNS samplers")
     param_map = []
     for p in free_params:
         orig = p.value
@@ -491,6 +508,8 @@ def _build_param_map(obj, free_params):
 
         mappings = []
         diff = slabs2 - base_slabs
+        for r in exact_rows:                       # SLD cells of exact layers are evaluated by the builder, not mapped
+            diff[r, 1:3] = 0.0
         for row, col in zip(*np.where(np.abs(diff) > 1e-10 * eps)):
             # Linear model: slab_value = intercept + slope * param_value
             # slope = d(slab_col) / d(param)  (computed via finite difference)
@@ -852,7 +871,13 @@ class ModelsBatchBuilder:
         self.base_bkg = np.array(
             [get_slabs_scale_bkg(obj)[2] for obj in self.objectives]
         )  # (n_energies,)
-        self.param_map = _build_param_map(self.objectives[0], self.free_params)
+        self.param_map = _build_param_map(self.objectives[0], self.free_params, allow_exact=True)
+        # exact (nonlinear) building-block optics: evaluated on the device from the coefficient columns of the population
+        self._exact = []                      # [(row, ExactOptics, {key: free index}, fixed dict)]
+        kid = {id(q): k for k, q in enumerate(self.free_params)}
+        for row, comp in _exact_rows(self.objectives[0]).items():
+            ks = {key: kid[id(c)] for key, c in comp.exact_coefs.items() if id(c) in kid}
+            self._exact.append((row, comp.exact_optics, ks))
         # energy-dependent linear optics (rsoxr_harness.optics): several free
         # parameters can drive one slab cell and the slopes differ per energy,
         # which the energy-0 map above cannot express → per-energy linear map
@@ -912,7 +937,7 @@ class ModelsBatchBuilder:
             if [p.name for p in f] != names0:
                 raise ValueError(f"{e:g} eV free-parameter layout differs from "
                                  f"{self.energies[0]:g} eV (linear optics needs one layout)")
-        maps = [_build_param_map(o, f) for o, f in zip(self.objectives, free)]
+        maps = [_build_param_map(o, f, allow_exact=True) for o, f in zip(self.objectives, free)]
         p0 = np.array([[p.value for p in f] for f in free])          # (E, n_free)
         cells = {}                                                   # (row, col) -> {k: [(slope, intercept) | None per e]}
         for ie, pm in enumerate(maps):
@@ -1008,6 +1033,12 @@ class ModelsBatchBuilder:
             layers_out[:, row, col] += (np.repeat(sl, popsize)
                                         * (pop_flat[:, k] - np.repeat(p0, popsize)))
 
+        for row, ex, ks in self._exact:                       # exact building-block optics (evaluated with the JAX code)
+            re, im = ex.eval_jax({key: jnp.asarray(pop_matrix[:, :, k]) for key, k in ks.items()}, self.energies)
+            lo = layers_out.reshape(n_energies, popsize, -1, 4)
+            lo[:, :, row, 1] = np.asarray(re)
+            lo[:, :, row, 2] = np.asarray(im)
+
         return layers_out, scale_out, bkg_out
 
     def _make_scatter_fn(self):
@@ -1027,6 +1058,8 @@ class ModelsBatchBuilder:
         bkg_k        = self._bkg_k
         lin = [(k, row, col, jnp.asarray(sl, jnp.float64), jnp.asarray(p0, jnp.float64))
                for k, row, col, sl, p0 in self._lin]
+        exact = self._exact
+        energies = list(self.energies)
 
         @jax.jit
         def scatter_fn(pop_matrix):
@@ -1040,6 +1073,9 @@ class ModelsBatchBuilder:
             for k, row, col, sl, p0 in lin:        # energy-dependent linear optics
                 layers = layers.at[:, :, row, col].add(
                     sl[:, None] * (pop_matrix[:, :, k] - p0[:, None]))
+            for row, ex, ks in exact:              # exact building-block optics: SLD cells from the coefficients
+                re, im = ex.eval_jax({key: pop_matrix[:, :, k] for key, k in ks.items()}, energies)
+                layers = layers.at[:, :, row, 1].set(re).at[:, :, row, 2].set(im)
             scale = base_scale_j[:, None] + jnp.zeros((n_e, pop_sz), jnp.float64)
             bkg   = base_bkg_j[:, None]   + jnp.zeros((n_e, pop_sz), jnp.float64)
             if scale_k is not None:

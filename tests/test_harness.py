@@ -2103,6 +2103,134 @@ def test_optics_linear_map_matches_refnx():
     p.remove_model("OL")
 
 
+def _optics_exact_recipe(name="OX", shared=True, mix=None, pos=0.8, fw=0.3, hf=0.5):
+    r = _optics_recipe(name, shared=shared, mix=mix)
+    pk = r.layers[1].optics["peaks"]
+    pk.update(pos_flex=pos, fwhm_flex=fw, height=hf, exact=True)
+    return r
+
+
+def test_optics_exact_peaks():
+    """Exact (nonlinear) building-block peaks: (a) the device slabs (JAX scatter and NumPy build_batch) equal refnx's
+    constrained SLDs for shared and per-energy coefficients with a blend; (b) at small pos / fw they reduce to the
+    linear map with dmu = heff·pos, dw = heff·fw; (c) at a large shift the real part equals an independent kkcalc
+    transform of the shifted peak (the first-order table is off there)."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import jax.numpy as jnp
+    import rsoxr_harness.optics as OPT
+    from gpu_reflect import ModelsBatchBuilder, extract_free_params
+    p = synthetic()
+    _optics_peak_model(p)
+    if "Film2" not in p.cfg["materials"]:
+        t = p.material_array("Film").copy()
+        t[:, 1] = 3.0 + 0.1 * (t[:, 0] - 280)
+        t[:, 2] = 0.5 + 0.3 * np.exp(-((t[:, 0] - 288) / 2.0) ** 2)
+        path = os.path.join(p.path, "Film2.csv")
+        np.savetxt(path, t, delimiter=",", header="Energy,SLD_Real,SLD_Imag", comments="")
+        p.add_material("Film2", kind="file", path=path)
+    mix = [{"name": "B", "material": "Film2", "coef": (0, 1, 0.3)}]
+    rng = np.random.default_rng(5)
+    for shared in (True, False):                                                         # (a)
+        p.add_model(_optics_exact_recipe("OX", shared=shared, mix=mix), overwrite=True)
+        objs = p.build_objectives("OX")["objectives"]
+        elist = sorted(objs)
+        mb = ModelsBatchBuilder(objs, elist)
+        assert len(mb._exact) == 1 and mb._exact[0][1].shared == shared
+        names = [q.name for q in mb.free_params]
+        assert "Film - pos:p1" in names and "Film - fw:p2" in names and "Film - dmu:p1" not in names
+        lo, hi = mb.bounds[:, 0], mb.bounds[:, 1]
+        pop = lo + (hi - lo) * rng.random((len(elist), 4, mb.n_free))
+        if shared:
+            for k, n in enumerate(names):
+                if n.startswith("Film - ") and ":" in n:
+                    pop[:, :, k] = pop[0, :, k][None, :]
+        dev = np.asarray(mb._scatter_fn(jnp.asarray(pop))[0])
+        npy = mb.build_batch(pop)[0].reshape(len(elist), 4, -1, 4)
+        worst = 0.0
+        for ie, e in enumerate(elist):
+            fp = extract_free_params(objs[e])
+            for ip in range(4):
+                for q, v in zip(fp, pop[ie, ip]):
+                    q.value = float(v)
+                sl = objs[e].model.structure.slabs()[:, :4]
+                worst = max(worst, np.abs(sl - dev[ie, ip]).max(), np.abs(sl - npy[ie, ip]).max())
+        assert worst < 1e-6, worst
+    # (b) linear limit
+    p.add_model(_optics_exact_recipe("OX"), overwrite=True)
+    r_lin = _optics_recipe("OL")
+    r_lin.layers[1].optics["peaks"].update(pos_flex=0.8, fwhm_flex=0.3, height=0.5)
+    p.add_model(r_lin, overwrite=True)
+    gx, gl = p.build_global("OX"), p.build_global("OL")
+    vals = {"scale": 1.07, "p1": (0.3, 0.004, 0.002), "p2": (-0.2, -0.003, 0.0015)}   # dh, pos, fw
+    for g, exact in ((gx, True), (gl, False)):
+        sp = g["shared_params"]
+        sp[("Film", "c:scale")].value = vals["scale"]
+        for n in ("p1", "p2"):
+            dh, pos, fw = vals[n]
+            h = {"p1": 2.0, "p2": 1.0}[n]
+            heff = vals["scale"] * h + dh
+            sp[("Film", f"dh:{n}")].value = dh
+            if exact:
+                sp[("Film", f"pos:{n}")].value, sp[("Film", f"fw:{n}")].value = pos, fw
+            else:
+                sp[("Film", f"dmu:{n}")].value, sp[("Film", f"dw:{n}")].value = heff * pos, heff * fw
+    for o_x, o_l in zip(gx["objectives"], gl["objectives"]):
+        a, b = (o.model.structure.slabs()[:, :4] for o in (o_x, o_l))
+        assert np.abs(a - b).max() < 2e-4 * max(1.0, np.abs(b).max()), np.abs(a - b).max()
+    # (c) large shift vs an independent kkcalc transform
+    comp = OPT.component_tables(p, p.get_model("OX"), "Film", log=lambda *_: None)
+    ex = comp["exact"]
+    v = {"c:scale": 1.0, "dh:p1": 0.3, "pos:p1": 0.7, "fw:p1": 0.25, "dh:p2": 0.0, "pos:p2": -0.5, "fw:p2": 0.0}
+    pert = ex.pert_np(v)
+    E = ex.E
+    f, d = "C8H8", 1.05
+    win = [E[0], E[-1]]
+    base = p.material_array("Film")[:, :3]
+    x_seed = np.maximum(np.interp(E, base[:, 0], base[:, 2]), 1e-3)
+    _, it = OPT._kk_call((E, x_seed, f, d, win))
+    x0 = x_seed.copy()
+    x0[0], x0[-1] = it[0], it[-1]
+    s0, _ = OPT._kk_call((E, x0, f, d, win))
+    s1, _ = OPT._kk_call((E, x0 + pert, f, d, win))
+    assert np.abs(ex.Mint[:, :] @ pert[1:-1] - (s1 - s0)).max() < 1e-6 * max(1.0, np.abs(s1 - s0).max()), \
+        np.abs(ex.Mint @ pert[1:-1] - (s1 - s0)).max()
+    # the first-order table is visibly off at this shift (that is what the exact mode is for)
+    assert OPT.tangent_error(285.5, 1.5, 0.7, 0.0) > 0.05
+    # (d) a stack mixing an exact building-block layer, a first-order one and an ordinary per-energy SLD layer
+    ox = _optics_exact_recipe("OX").layers[1].optics
+    lin = {"scale": (0.8, 1.2, 1.0), "shared": True, "peaks": {"model": "pm", "which": ["p1"],
+           "kk": {"formula": "C8H8", "density": 1.05}, "height": 0.4, "pos_flex": 0.1, "fwhm_flex": 0.05}}
+    r = R.ModelRecipe(name="MS", layers=[
+        LayerSpec("air"), LayerSpec("Cap", "Film", 40, 3, (30, 50, True), (1, 8, True), optics=lin),
+        LayerSpec("Film", "Film", 250, 5, (230, 270, True), (1, 10, True), optics=ox),
+        LayerSpec("SiO2", "SiO2", 15, 3, (10, 20, True), (1, 6, True)), LayerSpec("Si", "Si", 0, 4, (0, 0, False), (3, 5, False))],
+        instrument=R.InstrumentSpec(scale=1.0, bkg=1e-6, vary_bkg=False, dq=1.0, scale_bounds=(0.5, 2.0)))
+    p.add_model(r, overwrite=True)
+    g = p.build_global("MS")
+    assert g["checks"]["n_shared"] == 11 and ("Film", "pos:p1") in g["shared_params"] and ("Cap", "dmu:p1") in g["shared_params"]
+    objs = p.build_objectives("MS")["objectives"]
+    elist = sorted(objs)
+    mb = ModelsBatchBuilder(objs, elist)
+    assert [row for row, *_ in mb._exact] == [2] and mb._lin
+    names = [q.name for q in mb.free_params]
+    lo, hi = mb.bounds[:, 0], mb.bounds[:, 1]
+    pop = lo + (hi - lo) * rng.random((len(elist), 3, mb.n_free))
+    for k_, n in enumerate(names):
+        if n.split(" - ")[0] in ("Film", "Cap") and ":" in n:
+            pop[:, :, k_] = pop[0, :, k_][None, :]
+    dev = np.asarray(mb._scatter_fn(jnp.asarray(pop))[0])
+    for ie, e in enumerate(elist):
+        fp = extract_free_params(objs[e])
+        for ip in range(3):
+            for q, v in zip(fp, pop[ie, ip]):
+                q.value = float(v)
+            assert np.abs(objs[e].model.structure.slabs()[:, :4] - dev[ie, ip]).max() < 1e-6
+
+
 def test_optics_global_fit_recovers_truth():
     """Global CMA-ES of a building-block layer (scale + peak heights + small position / FWHM terms)
     recovers the coefficients that generated the data; derived SLDs are stored per energy."""
@@ -2156,6 +2284,65 @@ def test_optics_global_fit_recovers_truth():
         assert len(lb["objectives"]) == 8
         eff = main(["show", "-p", p.path, "O1"])
         assert eff in (0, None)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_optics_exact_global_fit_recovers_large_shift():
+    """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
+    change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import glob
+    import tempfile
+    from rsoxr_harness.__main__ import main
+    from rsoxr_harness.analysis import param_table
+    d = tempfile.mkdtemp(prefix="rsoxr_optics_ex_")
+    try:
+        p0 = make_synthetic_project(d, energies=tuple(np.arange(282.0, 289.5, 1.0)))
+        _optics_peak_model(p0)
+        p0.add_model(_optics_exact_recipe("OX"))
+        b = p0.build_global("OX")
+        truth = {"Film - c:scale": 1.12, "Film - dh:p1": 0.6, "Film - pos:p1": 0.7, "Film - fw:p1": 0.25,
+                 "Film - dh:p2": -0.3, "Film - pos:p2": 0.0, "Film - fw:p2": 0.0}
+        for sp in b["shared_params"].values():
+            sp.value = truth[sp.name]
+        for o in b["objectives"]:
+            for q in o.parameters.flattened():
+                if q.name == "Film - thick":
+                    q.value = 252.0
+                if q.name == "SiO2 - thick":
+                    q.value = 14.0
+        data_dir = p0.cfg["data"]["folder"]
+        for e, o in zip(b["energy_list"], b["objectives"]):
+            r = o.model(o.data.x)
+            f = glob.glob(os.path.join(data_dir, f"*{e:.1f}eV*"))[0]
+            np.savetxt(f, np.column_stack([o.data.x, r, 0.03 * r]))
+        p = FitProject.create(os.path.join(d, "proj2"), "Synth", data_dir, file_type="all")
+        for n in ("Film", "Si", "SiO2"):
+            p.add_material(n, source=p0.material(n))
+        p.cfg["nexafs_models"] = p0.cfg["nexafs_models"]
+        p.save()
+        p.add_model(_optics_exact_recipe("OX"))
+        assert main(["run", "fit", "-p", p.path, "--models", "OX", "--cpu", "--popsize", "128",
+                     "--gens", "600", "--tol", "0"]) == 0
+        pt = param_table(p.h5_path, "Synth", ["OX"])
+        for n in truth:
+            vals = pt[pt.param == n].value
+            assert len(vals) == 8 and np.allclose(vals, vals.iloc[0]), n
+        got = lambda n: float(pt[pt.param == n].value.iloc[0])
+        assert abs(got("Film - pos:p1") - 0.7) < 0.15, got("Film - pos:p1")
+        assert abs(got("Film - fw:p1") - 0.25) < 0.15
+        assert abs(got("Film - c:scale") - 1.12) < 0.03
+        assert abs(got("Film - thick") - 252.0) < 3.0
+        sld = pt[pt.param == "Film - sld"].value
+        assert sld.nunique() == 8
+        from rsoxr_harness.project import load_best
+        assert len(load_best(p, "OX")["objectives"]) == 8                 # rebuilt chi2 reproduces the stored one
+        assert main(["show", "-p", p.path, "OX"]) in (0, None)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

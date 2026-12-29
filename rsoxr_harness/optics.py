@@ -25,6 +25,7 @@ gpu_reflect.ModelsBatchBuilder switches to its per-energy linear map.
 """
 import numpy as np
 from refnx.analysis import Parameter, Parameters
+from refnx.analysis.parameter import BaseParameter
 from refnx.reflect import Slab
 
 
@@ -94,6 +95,191 @@ def attach(structure, layer, tables, coefs, energy):
     slab.sld.real.constraint = re_expr
     slab.sld.imag.constraint = im_expr
     structure[i] = LinCombSlab.from_slab(slab, coefs=attached)
+    return attached
+
+
+
+# ---------------------------------------------------------------------------
+# exact (nonlinear) building-block peaks
+# ---------------------------------------------------------------------------
+class ExactOptics:
+    """
+    Optical constants of one layer from exact Gaussian building-block peaks (recipe optics.peaks.exact=True):
+
+        isld(E) = c0·base_i(E) + Σ_m c_m·mix_m,i(E) + pert(E)
+        sld(E)  = c0·base_s(E) + Σ_m c_m·mix_m,s(E) + (M_int · pert_int)(E)       (KK, response matrix of the grid)
+        pert(E) = Σ_p [ (c0·h_p + dh_p)·G(E; μ_p + pos_p, w_p + fw_p)  −  c0·h_p·G(E; μ_p, w_p) ]
+
+    (G = unit-height Gaussian, w = FWHM, E on the model's axis: grid + shift; pert vanishes at the two end nodes).  c0, c_m,
+    dh, pos, fw are the layer's coefficients.  At small pos / fw this is the committed linear map with dmu = heff·pos,
+    dw = heff·fw (heff = c0·h + dh).  Evaluated in NumPy (refnx constraint, float64 reference) and in JAX
+    (ModelsBatchBuilder, all energies and population members at once).
+    """
+
+    def __init__(self, E, Mint, peaks, shift, base, mixes, shared, keys, fixed):
+        self.E = np.asarray(E, float)                    # KK grid; every data energy is a node
+        self.Mint = np.asarray(Mint, float)              # (n, n-2) response matrix without the end columns
+        self.peaks = peaks                               # [{"name", "mu", "w", "h"}]
+        self.shift = float(shift)
+        self.base = np.asarray(base, float)              # [E, Re, Im] table
+        self.mixes = [(n, np.asarray(t, float)) for n, t in mixes]
+        self.shared = bool(shared)
+        self.keys = list(keys)                           # coefficient keys: 'c:scale', 'c:<mix>', 'dh:<p>', 'pos:<p>', 'fw:<p>'
+        self.fixed = dict(fixed)                         # key -> value for the non-varying ones
+        self._cache = {}
+
+    # -- static per-energy pieces -------------------------------------------------
+    def node(self, e):
+        i = int(np.searchsorted(self.E, e - 1e-6))
+        if i >= self.E.size or abs(self.E[i] - e) > 1e-5:
+            raise ValueError(f"energy {e:g} eV is not a node of the KK grid")
+        return i
+
+    def tab_at(self, e):
+        """(base_re, base_im, [mix_re], [mix_im]) interpolated at e (cached)."""
+        r = self._cache.get(e)
+        if r is None:
+            ip = lambda t: (float(np.interp(e, t[:, 0], t[:, 1])), float(np.interp(e, t[:, 0], t[:, 2])))
+            b = ip(self.base)
+            m = [ip(t) for _, t in self.mixes]
+            r = self._cache[e] = (b[0], b[1], [x[0] for x in m], [x[1] for x in m], self.node(e))
+        return r
+
+    @staticmethod
+    def _g(x, mu, w):
+        return np.exp(-0.5 * ((x - mu) / (w / FWHM2SIG)) ** 2)
+
+    def _vals(self, v):
+        """coefficient values: v (dict) overlaid on the fixed ones."""
+        o = dict(self.fixed)
+        o.update(v)
+        return o
+
+    # -- NumPy (refnx constraint / reference) -------------------------------------
+    def pert_np(self, v):
+        v = self._vals(v)
+        c0 = v.get("c:scale", 1.0)
+        x = self.E + self.shift
+        pert = np.zeros_like(self.E)
+        for p in self.peaks:
+            n = p["name"]
+            pert += ((c0 * p["h"] + v.get(f"dh:{n}", 0.0)) * self._g(x, p["mu"] + v.get(f"pos:{n}", 0.0), p["w"] + v.get(f"fw:{n}", 0.0))
+                     - c0 * p["h"] * self._g(x, p["mu"], p["w"]))
+        pert[0] = pert[-1] = 0.0
+        return pert
+
+    def eval_np(self, v, e):
+        """(sld_real, sld_imag) at energy e for coefficient values v {key: float}."""
+        vv = self._vals(v)
+        c0 = vv.get("c:scale", 1.0)
+        br, bi, mr, mi, i = self.tab_at(e)
+        re, im = c0 * br, c0 * bi
+        for (n, _), a, b in zip(self.mixes, mr, mi):
+            c = vv.get(f"c:{n}", 0.0)
+            re += c * a
+            im += c * b
+        pert = self.pert_np(vv)
+        return re + float(self.Mint[i] @ pert[1:-1]), im + float(pert[i])
+
+    # -- JAX ------------------------------------------------------------------------
+    def _jax_static(self, energies):
+        import jax.numpy as jnp
+        key = ("jax", tuple(float(e) for e in energies))
+        r = self._cache.get(key)
+        if r is None:                              # NumPy only: this runs inside jit traces, nothing traced may be cached
+            rows = [self.tab_at(float(e)) for e in energies]
+            nodes = np.array([t[4] for t in rows])
+            r = self._cache[key] = dict(
+                br=np.array([t[0] for t in rows]), bi=np.array([t[1] for t in rows]),
+                mr=np.array([t[2] for t in rows]).reshape(len(rows), len(self.mixes)),
+                mi=np.array([t[3] for t in rows]).reshape(len(rows), len(self.mixes)),
+                nodes=nodes, Mrows=self.Mint[nodes])
+        return {k: jnp.asarray(v) for k, v in r.items()}
+
+    def _eval_jax(self, theta, st):
+        """theta: {key: (P,) array or float} (varying + fixed); st: static arrays of m energies → (m, P) re, im."""
+        import jax.numpy as jnp
+        th = dict(self.fixed)
+        th.update(theta)
+        c0 = th.get("c:scale", 1.0)
+        P = max([jnp.shape(v)[0] for v in th.values() if jnp.ndim(v) == 1] or [1])
+        c0 = jnp.broadcast_to(jnp.asarray(c0, jnp.float64), (P,))
+        x = jnp.asarray(self.E + self.shift)
+        pert = jnp.zeros((P, x.shape[0]), jnp.float64)
+        sg = 1.0 / FWHM2SIG
+        for p in self.peaks:
+            n = p["name"]
+            h = c0 * p["h"] + th.get(f"dh:{n}", 0.0)
+            mu = p["mu"] + th.get(f"pos:{n}", 0.0)
+            w = p["w"] + th.get(f"fw:{n}", 0.0)
+            g1 = jnp.exp(-0.5 * ((x[None, :] - jnp.reshape(mu, (-1, 1))) / (jnp.reshape(w, (-1, 1)) * sg)) ** 2)
+            g0 = jnp.exp(-0.5 * ((x - p["mu"]) / (p["w"] * sg)) ** 2)
+            pert = pert + jnp.reshape(h, (-1, 1)) * g1 - jnp.reshape(c0, (-1, 1)) * (p["h"] * g0)[None, :]
+        pert = pert.at[:, 0].set(0.0).at[:, -1].set(0.0)
+        re = c0[None, :] * st["br"][:, None] + (st["Mrows"] @ pert[:, 1:-1].T)
+        im = c0[None, :] * st["bi"][:, None] + pert[:, st["nodes"]].T
+        for j, (n, _) in enumerate(self.mixes):
+            c = jnp.broadcast_to(jnp.asarray(th.get(f"c:{n}", 0.0), jnp.float64), (P,))
+            re = re + c[None, :] * st["mr"][:, j][:, None]
+            im = im + c[None, :] * st["mi"][:, j][:, None]
+        return re, im
+
+    def eval_jax(self, theta, energies):
+        """Coefficients theta {key: (E, P)} (one value set per energy) → (re, im) each (E, P) at `energies`.
+        Shared coefficients (one global parameter) are evaluated once from the first energy's values and reused."""
+        import jax
+        import jax.numpy as jnp
+        st = self._jax_static(energies)
+        if self.shared:
+            return self._eval_jax({k: v[0] for k, v in theta.items()}, st)
+        def one(a):
+            th, s = a
+            r, i = self._eval_jax(th, {k: v[None] for k, v in s.items()})
+            return r[0], i[0]
+        return jax.lax.map(one, (theta, st))
+
+
+class ExactSLD(BaseParameter):
+    """refnx expression: real / imaginary SLD of an ExactOptics layer at one energy from its coefficient
+    Parameters (shared objects stay shared, so the global-fit machinery sees the dependency)."""
+
+    def __init__(self, exact, coefs, energy, part):
+        super().__init__()
+        self.exact, self.coefs, self.energy, self.part = exact, dict(coefs), float(energy), part
+        self._deps = [c for c in self.coefs.values() if isinstance(c, Parameter)]
+        self._vary = False
+
+    def _eval(self):
+        v = {k: (c.value if isinstance(c, Parameter) else float(c)) for k, c in self.coefs.items()}
+        re, im = self.exact.eval_np(v, self.energy)
+        return re if self.part == "re" else im
+
+    def __repr__(self):
+        return f"ExactSLD({self.part}, {self.energy:g} eV)"
+
+
+class ExactCombSlab(LinCombSlab):
+    """LinCombSlab whose SLD comes from ExactOptics (nonlinear in the coefficients): the GPU kernels evaluate
+    ``exact_optics`` instead of the finite-difference linear parameter map."""
+    linear_optics = False
+    exact_optics = None
+    exact_coefs = None
+
+
+def attach_exact(structure, layer, exact, coefs, energy):
+    """structure[layer] → ExactCombSlab with the exact optics at `energy`; returns the varying coefficient Parameters."""
+    idx = [i for i, c in enumerate(structure) if c.name == layer]
+    if len(idx) != 1:
+        raise KeyError(f"layer '{layer}' found {len(idx)}× in the structure")
+    i = idx[0]
+    slab = structure[i]
+    slab.sld.real.constraint = ExactSLD(exact, coefs, energy, "re")
+    slab.sld.imag.constraint = ExactSLD(exact, coefs, energy, "im")
+    attached = [c for c in coefs.values() if isinstance(c, Parameter)]
+    new = ExactCombSlab.from_slab(slab, coefs=attached)
+    new.exact_optics = exact
+    new.exact_coefs = dict(coefs)
+    structure[i] = new
     return attached
 
 
@@ -252,7 +438,39 @@ def component_tables(project, recipe, layer, energies=None, log=print):
             c if isinstance(c, float) else tuple(c[:3]) + ((c[3],) if not c[3] else ()))
     info = {}
     E = None
+    exact = None
     pk = o.get("peaks")
+    if pk and pk.get("exact"):
+        m, shift0 = _peak_model(project, pk)
+        shift = shift0 + pk["shift"]
+        E = kk_grid(Ed, pk["window"], pk["step"])
+        names = pk["which"] or [p["name"] for p in m["peaks"]]
+        have = {p["name"]: p for p in m["peaks"]}
+        miss = [n for n in names if n not in have]
+        if miss:
+            raise ValueError(f"layer {layer}: peaks {miss} not in the peak model (has {sorted(have)})")
+        try:
+            from .kkresponse import grid_matrix
+            M, _ = grid_matrix(os.path.join(project.path, "optics"), E, pk["kk"]["formula"], [E[0], E[-1]])
+        except ImportError:
+            raise ValueError(f"layer {layer}: optics.peaks.exact needs the kkcalc fork (grid response matrix)") from None
+        pl = [{"name": n, "mu": float(have[n]["energy"]["value"]), "w": float(have[n]["width"]["value"]),
+               "h": float(have[n]["height"]["value"])} for n in names]
+        exact = ExactOptics(E, M[:, 1:-1], pl, shift, base,
+                            [(mm["name"], project.material_array(mm["material"])[:, :3]) for mm in o["mix"]],
+                            o["shared"], keys=[], fixed={})
+        for n in names:
+            h, w = have[n]["height"]["value"], have[n]["width"]["value"]
+            hf, pf, wf = (_per_peak(pk[k], n) for k in ("height", "pos_flex", "fwhm_flex"))
+            hmax = h * (1.0 + hf)
+            for kind, rng in (("dh", hf * h), ("pos", pf), ("fw", wf * w)):
+                if rng:
+                    add(coef_key(kind, n), None, (-rng, rng, 0.0))
+            info[n] = {"energy": have[n]["energy"]["value"] - shift, "model_energy": have[n]["energy"]["value"],
+                       "width": w, "height": h, "height_frac": hf, "pos_flex": pf, "fwhm_flex": wf, "tangent_error": 0.0}
+        tables = [(k, t) for k, t in tables if t is not None]
+        log(f"[optics] {layer}: exact Gaussian peaks ({len(names)}) on {E.size} KK nodes ({E[0]:g}–{E[-1]:g} eV)")
+        return {"tables": tables, "specs": specs, "peaks": info, "E": E, "exact": exact}
     if pk:
         m, shift0 = _peak_model(project, pk)
         shift = shift0 + pk["shift"]
@@ -353,7 +571,13 @@ def attach_recipe_optics(project, recipe, objectives, energies, log=print):
                     coefs[key] = shared[key]
                 else:
                     coefs[key] = make_coefficient(f"{l.name} - {key}", spec)
-            attach(objectives[e].model.structure, l.name, comp["tables"], coefs, e)
+            if comp.get("exact") is not None:
+                ex = comp["exact"]
+                ex.keys = list(comp["specs"])
+                ex.fixed = {k: float(c) for k, c in coefs.items() if not isinstance(c, Parameter)}
+                attach_exact(objectives[e].model.structure, l.name, ex, coefs, e)
+            else:
+                attach(objectives[e].model.structure, l.name, comp["tables"], coefs, e)
         for key, c in shared.items():
             if isinstance(c, Parameter):
                 shared_out[(l.name, key)] = c
@@ -388,9 +612,16 @@ def effective_peaks(project, recipe, values):
             mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"]
             g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, n)}", 0.0))
             heff = c0 * h + g("dh")
+            pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)
+            if pk.get("exact"):                                   # coefficients are the shift / FWHM change themselves
+                dmu_eff, dw_eff = g("pos"), g("fw")
+                rows[n] = {"energy": mu - shift0 - pk["shift"], "height_ref": c0 * h, "height": heff,
+                           "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff, "pos_flex": pf, "fwhm_flex": wf * w,
+                           "tangent_error": 0.0,
+                           "at_limit": bool((pf and abs(dmu_eff) > pf * 0.999) or (wf and abs(dw_eff) > wf * w * 0.999))}
+                continue
             dmu_eff = g("dmu") / heff if abs(heff) > 1e-12 else np.nan
             dw_eff = g("dw") / heff if abs(heff) > 1e-12 else np.nan
-            pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)
             rows[n] = {"energy": mu - shift0 - pk["shift"], "height_ref": c0 * h, "height": heff,
                        "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff,
                        "pos_flex": pf, "fwhm_flex": wf * w,
