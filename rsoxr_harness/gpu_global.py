@@ -24,6 +24,8 @@ class FastGlobalFitness:
     def __init__(self, g, normalize_by_n_q=False, chunk=250, f32=True):
         import jax
         import jax.numpy as jnp
+        from .lm import enable_compile_cache
+        enable_compile_cache()          # the jitted generation block is then reused across runs of the same problem
         from gpu_reflect import ModelsBatchBuilder, extract_free_params, get_bounds_array
         objs, elist = g["objectives"], g["energy_list"]
         gparams = list(g["global_objective"].varying_parameters())

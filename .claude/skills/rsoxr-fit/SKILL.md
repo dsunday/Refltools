@@ -498,6 +498,9 @@ status in `Reflectivity/Brewer/Nov2025/TODO.md` section G. Code: `Refltools/nexa
      sparse → ~16 JVP colours instead of 1096 columns; checked equal to the dense Jacobian to 1e-13). Sparsity pattern cached in
      the compile-cache dir keyed by content (`chainpat_*.npz`). Brewer2 1096-param fit: 238 s originally → 59 s (LM) → 18 s warm /
      77 s cold. `REFLTOOLS_ESCAN_CHAIN=0` turns it off.
+   - **Global (energy-linked) CMA-ES** uses the same compile cache (`FastGlobalFitness` enables it): the jitted generation block
+     is a cache hit on re-runs of the same model/data. PS Model3g (45 E, 277 params, pop 500, 1000 gens): 23.7 s cold → 9.6 s warm
+     (process 31 → 15 s); steady state is ~9 ms/generation (fitness kernel 8 ms; chunk size 100–500 makes no difference).
    - **KK response speed.** The KK map is built from one grid-only response matrix (cached `kkgrid_*.npz`) plus per-formula offsets
      (`kkoff_*.npz`, 4 kkcalc transforms once); any further density is a scalar multiply (0.02 s vs ~700 transforms per density).
    - Check the refined peaks before accepting: remove peaks that sit within ~0.1 eV of a neighbour (a refit without p3 cost only +2 to +8
