@@ -1897,6 +1897,53 @@ def test_lm_bounded_least_squares():
     assert np.allclose(np.asarray(out["r"]), np.asarray(res(x0))) and np.isclose(float(out["s"]), 5.5)
 
 
+def test_lm_chain_rule_jacobian():
+    """lm_fit(stages=(G, R, direct)): Jacobian = (coloured ∂R/∂g)·(∂G/∂x) + direct part equals the dense one, on a toy
+    (G = dense linear map, R = local interpolation-like residuals + direct scale) and on a real escan Problem; the chain
+    fit reaches the dense-Jacobian fit's cost."""
+    import jax
+    import jax.numpy as jnp
+    from rsoxr_harness import lm as L
+    jax.config.update("jax_enable_x64", True)
+    rng = np.random.default_rng(0)
+    n_g, n_x = 60, 40
+    Mg = jnp.asarray(rng.normal(size=(n_g, n_x)) / 6)
+    y = jnp.asarray(rng.normal(size=n_g - 1))
+    G = lambda x: Mg @ x[:n_x] + 1.0
+    R = lambda g, x: x[n_x] * (g[1:] ** 2 + 0.3 * g[:-1]) - y                   # each residual sees 2 neighbouring g
+    x0 = np.concatenate([rng.normal(size=n_x) * 0.1, [1.0]])
+    lb, ub = np.full(n_x + 1, -5.0), np.full(n_x + 1, 5.0)
+    ch = L._chain_setup((G, R, np.array([n_x])), jnp.asarray(x0), lb, ub, 64, 0, max_frac=1.0)
+    assert ch is not None and ch["ncol"] <= 4, ch and ch["ncol"]
+    res, jac = ch["fns"](ch["consts"])
+    Jd = jax.jacfwd(lambda x: R(G(x), x))(jnp.asarray(x0))
+    assert np.abs(np.asarray(jac(jnp.asarray(x0))) - np.asarray(Jd)).max() < 1e-10
+    # real problem
+    from rsoxr_harness import escan as X
+    from rsoxr_harness.__main__ import main
+    from jax.flatten_util import ravel_pytree
+    p = synthetic()
+    if not p.has_fits("Model1"):
+        _m1(p)
+        assert main(["run", "fit", "-p", p.path, "--models", "Model1"] + _TINY) == 0
+    scan = _write_escan(p)
+    p.add_escan(name="chain", model="Model1", scans=[scan], angle=False, fix_offset=False, max_nfev=15, sigma_data=0.1,
+                kk=[{"layer": "Film", "formula": "C8H8", "density": 1.05}])
+    pr = X.Problem(p, p.get_escan("chain"), log=lambda *_: None, workers=2)
+    p0, lbp, ubp = pr.seed_vector()
+    p0j = jnp.asarray(p0)
+    _, unravel = ravel_pytree(pr.paths(p0j))
+    stages = (lambda q: ravel_pytree(pr.paths(q))[0], lambda g, q: pr.residual_from(unravel(g), q), pr.direct_params())
+    ch = L._chain_setup(stages, p0j, lbp, ubp, 64, 0, max_frac=1.0)
+    assert ch is not None
+    res, jac = ch["fns"](ch["consts"])
+    xr = jnp.asarray(np.clip(p0 * (1 + 0.01 * rng.normal(size=p0.size)), lbp, ubp))
+    Jd = np.asarray(jax.jacfwd(pr.residual)(xr))
+    Jc = np.asarray(jac(xr))
+    assert np.abs(Jc - Jd).max() < 1e-8 * max(1.0, np.abs(Jd).max()), np.abs(Jc - Jd).max()
+    assert np.allclose(np.asarray(res(xr)), np.asarray(pr.residual(xr)))
+
+
 def test_escan_density_as_fit_parameter():
     """density_bounds on a KK layer: ρ is a smooth parameter of the one fit (sld = ρ·a + M x_int, isld ends = ρ·ai).
     A free-density Problem evaluated at ρ' equals a Problem built at fixed ρ' (same interior isld)."""

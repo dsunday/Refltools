@@ -494,6 +494,10 @@ status in `Reflectivity/Brewer/Nov2025/TODO.md` section G. Code: `Refltools/nexa
      LM ends 0.02 % higher) — LM needs more, cheaper evaluations. The jitted solve is cached on disk (`~/.cache/rsoxr_jax`,
      `REFLTOOLS_JAX_CACHE=<dir>` or `0` = off), so a second process/density skips the ~30 s compile — for trf too (residual/Jacobian
      jits take their constants as arguments; IMEC 42-param fit 31 s → 9 s warm).
+     Large 'nodes' fits use a **chain-rule Jacobian** (J = ∂R/∂g·∂G/∂x with g = optical constants on the energy grid; ∂R/∂g is
+     sparse → ~16 JVP colours instead of 1096 columns; checked equal to the dense Jacobian to 1e-13). Sparsity pattern cached in
+     the compile-cache dir keyed by content (`chainpat_*.npz`). Brewer2 1096-param fit: 238 s originally → 59 s (LM) → 18 s warm /
+     77 s cold. `REFLTOOLS_ESCAN_CHAIN=0` turns it off.
    - **KK response speed.** The KK map is built from one grid-only response matrix (cached `kkgrid_*.npz`) plus per-formula offsets
      (`kkoff_*.npz`, 4 kkcalc transforms once); any further density is a scalar multiply (0.02 s vs ~700 transforms per density).
    - Check the refined peaks before accepting: remove peaks that sit within ~0.1 eV of a neighbour (a refit without p3 cost only +2 to +8

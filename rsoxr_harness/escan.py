@@ -920,11 +920,15 @@ class Problem:
         return jnp.asarray(b[4]), jnp.asarray(b[5])
 
     def forward(self, p):
+        return self.forward_from(self.paths(p), p)
+
+    def forward_from(self, P, p):
+        """Reflectivities from the per-layer optical-constant arrays P (see ``paths``) and the remaining parameters —
+        everything in ``p`` except the KK-layer x / ρ / offset entries, which act only through P."""
         import jax
         import jax.numpy as jnp
         from gpu_reflect import _jabeles_smeared_pos
         smear = jax.vmap(_jabeles_smeared_pos, in_axes=(0, None, 0, 0, 0))
-        P = self.paths(p)
         Re = []
         for j, ((Es, _, _), qq) in enumerate(zip(self.scans, self.QQe)):
             lay = self._layers(Es, False, P, p)
@@ -938,8 +942,21 @@ class Problem:
         return Ra, Re, P
 
     def residual(self, p):
+        return self.residual_from(self.paths(p), p)
+
+    def direct_params(self):
+        """Indices of the parameters that enter the residual other than through ``paths`` (geometry, scale, bkg, …)."""
+        via_paths = set()
+        for n in self.kk_layers:
+            via_paths |= set(np.arange(self.NP)[self.idx[("x", n)]].tolist())
+            for key in (("rho", n), ("c", n)):
+                if key in self.idx:
+                    via_paths.add(int(self.idx[key]))
+        return np.array([i for i in range(self.NP) if i not in via_paths], dtype=int)
+
+    def residual_from(self, P, p):
         import jax.numpy as jnp
-        Ra, Re, P = self.forward(p)
+        Ra, Re, P = self.forward_from(P, p)
         parts = []
         if self.angle:
             parts.append(((jnp.log(jnp.maximum(Ra, 1e-12)) - self.lnRa) * self.Wa).ravel())
@@ -1164,9 +1181,15 @@ def run(project, name, start="last", max_nfev=None, workers=8, log=print, simula
             from .lm import lm_fit
             free = np.ones(pr.NP, bool)
             free[pinned] = False
-            x_, cost_, nfev_, status_, njev_, jinfo = lm_fit(pr.residual, p0, lb, ub, free, nfev_max, jac_chunk=JAC_CHUNK)
+            from jax.flatten_util import ravel_pytree
+            _, _unravel = ravel_pytree(pr.paths(p0j))
+            stages = (lambda p: ravel_pytree(pr.paths(p))[0],
+                      lambda g, p: pr.residual_from(_unravel(g), p), pr.direct_params())
+            x_, cost_, nfev_, status_, njev_, jinfo = lm_fit(pr.residual, p0, lb, ub, free, nfev_max, jac_chunk=JAC_CHUNK,
+                                                             stages=None if os.environ.get("REFLTOOLS_ESCAN_CHAIN", "1") == "0" else stages)
             log(f"[escan] {name}: on-device LM ({jinfo['mode']} steps; Jacobian "
-                + (f"sparse, {jinfo['colors']} colours for {pr.NP} parameters" if jinfo["sparse"] else "dense") + ")")
+                + (f"{'chain-rule' if jinfo['sparse'] == 'chain' else 'sparse'}, {jinfo['colors']} colours for {pr.NP} parameters"
+                   if jinfo["sparse"] else "dense") + ")")
             r = SimpleNamespace(x=x_, cost=cost_, nfev=nfev_, status=status_, njev=njev_)
     p = r.x
     Ra, Re, P = hoisted(pr.forward, jnp.asarray(p))

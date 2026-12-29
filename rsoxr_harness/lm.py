@@ -180,7 +180,88 @@ SPARSE_MIN = 100          # parameters: below this the dense forward-mode Jacobi
 NORMAL_MIN = 256          # parameters: above this the damped step uses Cholesky of JᵀJ + λD (QR below)
 
 
-def lm_fit(residual, x0, lb, ub, free, max_nfev, jac_chunk=None, sparse="auto", mode="auto", seed=0, **kw):
+def _chain_setup(stages, x0, lb, ub, jac_chunk, seed, max_frac=0.25):
+    """Prepare the chain-rule Jacobian of ``lm_fit(stages=...)``: trace G and R with their constants hoisted, find the
+    sparsity pattern of ∂R/∂(g, x[direct]) from one dense Jacobian at a perturbed point, colour it.  → None when the
+    colouring needs more than a quarter of the parameter count in JVPs (then the plain Jacobian is used), else a dict
+    with ``consts`` and ``fns(consts) -> (res, jac)`` (to be called inside the jitted solve)."""
+    import numpy as np
+    G, R, direct = stages
+    direct = np.asarray(direct, dtype=int)
+    n = x0.shape[0]
+    cjG = jax.make_jaxpr(G)(x0)
+    ng = cjG.out_avals[0].shape[0]
+    g0 = jnp.zeros(ng, x0.dtype)
+    cjR = jax.make_jaxpr(R)(g0, x0)
+    m = cjR.out_avals[0].shape[0]
+    nd = direct.size
+    nu = ng + nd
+    cG = tuple(jnp.asarray(c) for c in cjG.consts)
+    cR = tuple(jnp.asarray(c) for c in cjR.consts)
+    jG, jR = cjG.jaxpr, cjR.jaxpr
+    direct_j = jnp.asarray(direct)
+
+    def Gx(x, cs):
+        return jax_eval_jaxpr(jG, cs[0], x)[0]
+
+    def Ru(u, x, cs):                               # residuals as a function of u = (g, x[direct])
+        return jax_eval_jaxpr(jR, cs[1], u[:ng], x.at[direct_j].set(u[ng:]))[0]
+
+    cs = (cG, cR)
+
+    @jax.jit
+    def dense_u(x, cs):
+        u0 = jnp.concatenate([Gx(x, cs), x[direct_j]])
+        return chunked_jacfwd(lambda u: Ru(u, x, cs), nu, jac_chunk)(u0)
+
+    rng = np.random.default_rng(seed)
+    lbn, ubn = np.asarray(lb, float), np.asarray(ub, float)
+    width = np.where(np.isfinite(ubn - lbn), ubn - lbn, 1.0)
+    x1 = np.clip(np.asarray(x0) + 0.03 * width * rng.uniform(-1, 1, n), lbn, ubn)
+    # the pattern depends only on the program and its constants (energies, grids, data masks): cached on disk by content
+    import hashlib, os
+    cdir = enable_compile_cache()
+    key = hashlib.sha1(str((jG, jR, m, ng, direct.tolist())).encode())
+    for c in (*cG, *cR):
+        key.update(np.ascontiguousarray(np.asarray(c)).tobytes())
+    cpath = os.path.join(cdir, f"chainpat_{key.hexdigest()[:20]}.npz") if cdir else None
+    patt = ccol = None
+    if cpath and os.path.exists(cpath):
+        z = np.load(cpath)
+        patt = np.unpackbits(z["patt"], axis=1)[:, :nu].astype(bool)
+        ccol, ncol = z["ccol"], int(z["ncol"])
+    else:
+        patt = np.asarray(dense_u(jnp.asarray(x1), cs)) != 0.0
+        ccol, ncol = greedy_coloring(patt)
+        if cpath:
+            np.savez_compressed(cpath, patt=np.packbits(patt, axis=1), ccol=ccol, ncol=ncol)
+    if ncol >= max_frac * n:
+        return None
+    T = np.zeros((ncol, nu))
+    T[ccol, np.arange(nu)] = 1.0
+    sp = (jnp.asarray(patt), jnp.asarray(ccol), jnp.asarray(T))
+    chunk = jac_chunk or JAC_CHUNK
+
+    def fns(cs_all):
+        cs, (patt_, ccol_, T_) = cs_all
+        res = lambda x: jax_eval_jaxpr(jR, cs[1], Gx(x, cs), x)[0]
+
+        def jac(x):
+            g = Gx(x, cs)
+            A = chunked_jacfwd(lambda z: Gx(z, cs), n, jac_chunk)(x)                  # (ng, n)
+            u0 = jnp.concatenate([g, x[direct_j]])
+            _, f_jvp = jax.linearize(lambda u: Ru(u, x, cs), u0)
+            nb = -(-T_.shape[0] // chunk)
+            Tp = jnp.zeros((nb * chunk, nu), T_.dtype).at[:T_.shape[0]].set(T_).reshape(nb, chunk, nu)
+            JC = lax.map(jax.vmap(f_jvp), Tp).reshape(nb * chunk, -1)[:T_.shape[0]]    # (colors, m)
+            Ju = JC.T[:, ccol_] * patt_                                                # (m, nu)
+            return (Ju[:, :ng] @ A).at[:, direct_j].add(Ju[:, ng:])
+        return res, jac
+
+    return {"consts": (cs, sp), "fns": fns, "ncol": ncol, "ng": ng}
+
+
+def lm_fit(residual, x0, lb, ub, free, max_nfev, jac_chunk=None, sparse="auto", mode="auto", seed=0, stages=None, **kw):
     """Bounded LM fit of ``residual(x)`` from x0, compiled with the problem's constants (arrays closed over by
     ``residual``: data, response matrices, grids) hoisted to explicit arguments (jaxpr re-evaluation).  The compiled
     program then depends only on shapes and structure, so it is served from the persistent cache (``enable_compile_cache``)
@@ -190,16 +271,36 @@ def lm_fit(residual, x0, lb, ub, free, max_nfev, jac_chunk=None, sparse="auto", 
     dense Jacobians at x0 and a perturbed point, the columns are coloured (columns sharing no row get one colour) and each
     iteration needs one JVP per colour instead of one per parameter — e.g. 1096 → ~tens for the per-energy KK nodes.
     mode: "auto" | "qr" | "normal" (see make_lm).
+    stages: optional (G, R, direct) with residual(x) = R(G(x), x): G(x) → flat vector g of intermediates (e.g. optical
+    constants on the energy grid), R(g, x) → residuals, ``direct`` = indices of x entering R other than through G.  Then
+    J = ∂R/∂g · ∂G/∂x + ∂R/∂x|direct: ∂R/∂g is sparse (each residual sees the few nodes of its own energy) and is
+    recovered with one JVP per colour, ∂G/∂x (cheap, linear-ish) is dense, and the product is one matmul.  Used when
+    it needs far fewer JVPs than the dense Jacobian (info["sparse"] == "chain"); else the plain path is used.
     → (x, cost, nfev, status, njev, info) with numpy / python scalars; ``info`` = {"colors", "mode", "sparse"}."""
     import numpy as np
     enable_compile_cache()
     x0 = jnp.asarray(x0)
     # hoist the arrays the residual closes over (data, response matrices, grids: baked into the program as literals
     # by a plain jit) into explicit arguments: trace once, re-evaluate the jaxpr with the constants as inputs
+    n = x0.shape[0]
+    chain = _chain_setup(stages, x0, lb, ub, jac_chunk, seed) if (stages is not None and
+                                                                  (n >= SPARSE_MIN if sparse == "auto" else bool(sparse))) else None
+    if chain is not None:
+        lbj, ubj = jnp.asarray(lb), jnp.asarray(ub)
+        mode = ("normal" if n > NORMAL_MIN else "qr") if mode == "auto" else mode
+
+        @jax.jit
+        def run_chain(x0, lb, ub, free, nmax, cs):
+            res, jac = chain["fns"](cs)
+            return make_lm(res, jac, mode=mode, **kw)(x0, lb, ub, free, nmax)
+
+        x, cost, nfev, status, njev = run_chain(x0, lbj, ubj, jnp.asarray(free), jnp.asarray(max_nfev, jnp.int32),
+                                                chain["consts"])
+        return (np.asarray(x), float(cost), int(nfev), int(status), int(njev),
+                {"colors": chain["ncol"], "mode": mode, "sparse": "chain", "n_g": chain["ng"]})
     cj = jax.make_jaxpr(residual)(x0)
     consts = tuple(jnp.asarray(c) for c in cj.consts)
     jaxpr = cj.jaxpr
-    n = x0.shape[0]
     use_sparse = (n >= SPARSE_MIN) if sparse == "auto" else bool(sparse)
     mode = ("normal" if n > NORMAL_MIN else "qr") if mode == "auto" else mode
     lbj, ubj = jnp.asarray(lb), jnp.asarray(ub)
