@@ -366,6 +366,8 @@ def _run_sampling(project, job):
     from gpu_reflect import extract_free_params
 
     method = job["kind"]
+    from .lm import enable_compile_cache
+    enable_compile_cache()      # re-running the same energy/model reuses the compiled sampler (NUTS ~9 s, JAXNS ~17 s each)
     p = dict(job["params"])
     h5, sample = p.pop("h5", None), p.pop("sample", None)
     force = p.pop("force", False)
