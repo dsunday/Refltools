@@ -2526,6 +2526,153 @@ def test_free_composition_matches_fixed_route_and_recovers_truth():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_multi_edge_building_block_and_link_groups():
+    """optics.peaks.edges (C K + O K building blocks in one layer) and links.groups: (a) kk_grid splits distant energy clusters;
+    (b) recipe validation; (c) fixed-formula route == free-composition route (all counts fixed) over both edges, device and
+    refnx; each edge's peak ratio is 1 at the composition its model was normalised to; (d) LM recovers a known O count and
+    density from data simulated over both edges, and (e) different film thicknesses at the two edges are recovered when the
+    thickness is shared per group (one parameter per group), while the optics coefficients stay shared by all energies."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import copy
+    import glob
+    import tempfile
+    import jax.numpy as jnp
+    import rsoxr_harness.optics as OPT
+    from rsoxr_harness import composition as CO, nexafs as N
+    from rsoxr_harness.gpu_global import FastGlobalFitness
+    eC = tuple(np.arange(276.0, 296.1, 4.0))
+    eO = tuple(np.arange(526.0, 546.1, 4.0))
+    # (a) grid
+    E = OPT.kk_grid(eC + eO, None, 0.1)
+    gap = E[(E > 300.0) & (E < 520.0)]
+    assert len(gap) < 125 and np.all(np.diff(E[(E > 297.5) & (E < 520.0)]) < 2.0001), len(gap)
+    assert all(np.isclose(E, e).any() for e in eC + eO)
+    E1 = OPT.kk_grid(eC, None, 0.1)
+    assert np.all(np.diff(E1[(E1 > 275) & (E1 < 297)]) < 0.1001)
+    d = tempfile.mkdtemp(prefix="rsoxr_multiedge_")
+    try:
+        p0 = make_synthetic_project(d, energies=eC + eO)
+        N.new_peak_model(p0, "pmC", [N.peak("p1", 285.5, 1.5, 2.0), N.peak("p2", 287.5, 2.0, 1.0)],
+                         edges=[N.edge(288.0, 1.0, width=0.6, decay=0.0)])
+        N.new_peak_model(p0, "pmO", [N.peak("p1", 531.0, 1.5, 2.0), N.peak("p2", 538.0, 3.0, 1.0)],
+                         edges=[N.edge(541.5, 1.0, width=2.0, decay=0.0)])
+        EDGES = [{"element": "C", "model": "pmC", "kk_ref": {"formula": "C8H8", "density": 1.05}},
+                 {"element": "O", "model": "pmO", "shift": 0.5, "kk_ref": {"formula": "C8H8O2", "density": 1.2}}]
+
+        def recipe(name, counts, dens, edges=EDGES, formula="C8H8O2", rho0=1.2, groups=None, tvary=False):
+            r = _optics_exact_recipe(name)
+            pk = r.layers[1].optics["peaks"]
+            for k in ("model", "fit"):
+                pk.pop(k, None)
+            pk.update(edges=copy.deepcopy(edges), reference="composition", kk={"formula": formula, "density": rho0},
+                      height=0.5, pos_flex=0.0, fwhm_flex=0.0, window=None)
+            if counts is not None:
+                pk["composition"] = {"counts": counts, "density": dens}
+            r.layers[1].optics["scale"] = 1.0
+            if groups:
+                r.layers[1].thickness_bounds = (230.0, 270.0, True)
+                r.links = {"params": {"Film": ["thickness"]}, "energies": None, "groups": groups}
+            elif not tvary:
+                r.layers[1].thickness_bounds = (250.0, 250.0, False)
+            return r
+        # (b) validation
+        nrm = lambda r_: R.normalize_optics(copy.deepcopy(r_.layers[1].optics))
+        o = nrm(recipe("V", None, None))
+        assert [e["element"] for e in o["peaks"]["edges"]] == ["C", "O"] and o["peaks"]["edges"][1]["shift"] == 0.5
+        for bad in (EDGES + [EDGES[0]],                                                    # element twice
+                    [{"element": "Si", "model": "pmC", "kk_ref": EDGES[0]["kk_ref"]}],     # not a K-edge element
+                    [{"element": "C", "model": "pmC"}]):                                   # no kk_ref
+            try:
+                nrm(recipe("B", None, None, edges=bad))
+                raise AssertionError("invalid edges accepted")
+            except ValueError:
+                pass
+        try:
+            r = recipe("B", None, None)
+            r.layers[1].optics["peaks"].pop("reference")
+            R.normalize_optics(copy.deepcopy(r.layers[1].optics))
+            raise AssertionError("edges need reference='composition'")
+        except ValueError:
+            pass
+        # (c) fixed == free over both edges
+        p0.add_model(recipe("FIXED", None, None), overwrite=True)
+        p0.add_model(recipe("FREE0", {"C": 8, "H": 8, "O": 2}, 1.2), overwrite=True)
+        gA, gB = p0.build_global("FIXED"), p0.build_global("FREE0")
+        bA, bB = FastGlobalFitness(gA), FastGlobalFitness(gB)
+        xA = np.array([q.value for q in gA["global_objective"].varying_parameters()])
+        xB = np.array([q.value for q in gB["global_objective"].varying_parameters()])
+        assert np.allclose(xA, xB)
+        rA = np.asarray(bA.residual_jax()(jnp.asarray(xA)))
+        rB = np.asarray(bB.residual_jax()(jnp.asarray(xB)))
+        assert np.abs(rA - rB).max() < 1e-5 * max(1.0, np.abs(rA).max()), np.abs(rA - rB).max()
+        assert abs(float(gA["global_objective"].chisqr()) / float(gB["global_objective"].chisqr()) - 1) < 1e-6
+        assert abs(float(np.sum(rB ** 2)) / float(gB["global_objective"].chisqr()) - 1) < 2e-3
+        ex = [c for c in gB["structures"][0] if c.name == "Film"][0].exact_optics
+        r_ = ex.comp.ratios_np([8, 8, 2], 1.2)
+        assert abs(r_[1] - 1.0) < 1e-9 and r_.shape == (2,), r_                              # O edge at its own reference composition
+        assert abs(ex.comp.ratios_np([8, 8, 4], 1.2)[1] / r_[1] - 2 * 136.15 / 168.15) < 5e-3      # n_O / M at equal density
+        # both edges visible: C peak near 285.5, O peak near 531.5 (shift 0.5 moves the model's 531 to 530.5 on the data axis)
+        re_, im_ = ex.curve_np({k: float(c) if not hasattr(c, "vary") else c.value for k, c in
+                                [(k_, c_) for k_, c_ in gB["structures"][0][1].exact_coefs.items()]})
+        Eg = ex.E
+        pre, pkc = im_[np.argmin(abs(Eg - 280.0))], im_[np.argmin(abs(Eg - 285.5))]
+        preO, pkO = im_[np.argmin(abs(Eg - 524.0))], im_[np.argmin(abs(Eg - 530.5))]
+        assert pkc > 1.5 * pre and pkO > 1.5 * preO, (pre, pkc, preO, pkO)
+        # (d) LM recovers O = 3, rho = 1.25 from data over both edges
+        p0.add_model(recipe("TRUTH", {"C": 8, "H": 8, "O": 3}, 1.25), overwrite=True)
+        gT = p0.build_global("TRUTH")
+        data_dir = p0.cfg["data"]["folder"]
+
+        def write_data(g):
+            for e, o_ in zip(g["energy_list"], g["objectives"]):
+                rr = o_.model(o_.data.x)
+                f = glob.glob(os.path.join(data_dir, f"*{e:.1f}eV*"))[0]
+                np.savetxt(f, np.column_stack([o_.data.x, rr, 0.03 * rr]))
+        write_data(gT)
+        p = FitProject.create(os.path.join(d, "proj2"), "Synth", data_dir, file_type="all")
+        for n in ("Film", "Si", "SiO2"):
+            p.add_material(n, source=p0.material(n))
+        p.cfg["nexafs_models"] = p0.cfg["nexafs_models"]
+        p.save()
+        rf = recipe("FREE", {"C": 8, "H": 8, "O": [0.0, 6.0, 1.0]}, [0.8, 1.6, 1.0])
+        p.add_model(rf, overwrite=True)
+        x, c, info = CO.fit_recipe_lm(p, p.get_model("FREE"), max_nfev=300)
+        got = dict(zip(info["param_names"], x))
+        assert abs(got["Film - rho"] - 1.25) < 0.05 and abs(got["Film - n:O"] - 3.0) < 0.5, got
+        # (e) per-group thickness: C-edge energies at 250 Å, O-edge energies at 258 Å
+        grp = {"C": [{"erange": [270.0, 300.0]}], "O": [{"erange": [520.0, 550.0]}]}
+        p0.add_model(recipe("GT", {"C": 8, "H": 8, "O": 3}, 1.25, groups=grp), overwrite=True)
+        gG = p0.build_global("GT")
+        assert gG["checks"]["n_shared"] == 2 + 4 and sorted(k[1] for k in gG["shared_params"] if k[0] == "Film"
+                                                              and "thick" in k[1]) == ["thickness@C", "thickness@O"], gG["shared_params"].keys()
+        gG["shared_params"][("Film", "thickness@C")].value = 250.0
+        gG["shared_params"][("Film", "thickness@O")].value = 258.0
+        write_data(gG)
+        p2 = FitProject.create(os.path.join(d, "proj3"), "Synth", data_dir, file_type="all")
+        for n in ("Film", "Si", "SiO2"):
+            p2.add_material(n, source=p0.material(n))
+        p2.cfg["nexafs_models"] = p0.cfg["nexafs_models"]
+        p2.save()
+        rg = recipe("GFIT", {"C": 8, "H": 8, "O": [0.0, 6.0, 1.0]}, [0.8, 1.6, 1.0], groups=grp)
+        p2.add_model(rg, overwrite=True)
+        xg, cg, ig = CO.fit_recipe_lm(p2, p2.get_model("GFIT"), max_nfev=300)
+        gotg = dict(zip(ig["param_names"], xg))
+        assert abs(gotg["Film - thick@C"] - 250.0) < 3.0 and abs(gotg["Film - thick@O"] - 258.0) < 3.0, gotg
+        assert abs(gotg["Film - rho"] - 1.25) < 0.06, gotg
+        # a model with a group missing an energy is rejected on save
+        try:
+            p2.add_model(recipe("GBAD", {"C": 8, "H": 8, "O": 3}, 1.25, groups={"C": [{"erange": [270.0, 300.0]}]}), overwrite=True)
+            raise AssertionError("incomplete link groups accepted")
+        except Exception as ex_:
+            assert "link groups" in str(ex_), ex_
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_optics_exact_global_fit_recovers_large_shift():
     """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
     change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""

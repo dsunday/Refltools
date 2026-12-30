@@ -242,7 +242,7 @@ def _run_global_fit(project, job, recipe):
           f"{ck['n_global']} free parameters ({ck['n_shared']} shared: "
           + ", ".join(f"{l} {pn}" for l, pn in g["shared_params"]) + ")", flush=True)
     print(f"[harness] checks OK: parameter count {ck['n_global']} = "
-          f"{ck['n_independent']} - ({ck['n_energies']}-1)x{ck['n_shared']}; "
+          f"{ck['n_independent']} independent minus the shared copies; "
           f"shared identity; χ² additivity", flush=True)
     originals = {e: copy.deepcopy(o) for e, o in zip(elist, objs)}
     chi0 = {e: float(o.chisqr()) for e, o in zip(elist, objs)}

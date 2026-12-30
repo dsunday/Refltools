@@ -80,6 +80,52 @@ def _coef_spec(x, what):
     return [lo, hi, start, vary]
 
 
+K_EDGE_ELEMENTS = ("C", "N", "O", "F")
+
+
+def _norm_edges(pk, edges):
+    """Multi-edge building block: optics.peaks.edges = [{"element": "C", "model"|"fit": ..., "shift", "kk_ref", "which",
+    "height", "pos_flex", "fwhm_flex"}, ...] — one entry per absorption edge of the layer (each with its own peak model,
+    energy shift and the composition that model was normalised to).  Top-level model/fit/shift/kk_ref/which/height/pos_flex/
+    fwhm_flex are defaults for entries that omit them.  → pk with a normalised, ordered "edges" list."""
+    dflt = {k: pk.pop(k) for k in ("model", "fit", "shift", "kk_ref", "which", "height", "pos_flex", "fwhm_flex") if k in pk}
+    out, seen = [], set()
+    for e in edges:
+        e = dict(e)
+        bad = set(e) - {"element", "model", "fit", "shift", "kk_ref", "which", "height", "pos_flex", "fwhm_flex"}
+        if bad:
+            raise ValueError(f"optics.peaks.edges entry: unknown key(s) {sorted(bad)}")
+        el = str(e.get("element", ""))
+        if el not in K_EDGE_ELEMENTS:
+            raise ValueError(f"optics.peaks.edges: element must be one of {K_EDGE_ELEMENTS} (K edges), got '{el}'")
+        if el in seen:
+            raise ValueError(f"optics.peaks.edges: element {el} appears twice")
+        seen.add(el)
+        if "model" in e or "fit" in e:
+            src = {k: e[k] for k in ("model", "fit") if k in e}
+        else:
+            src = {k: dflt[k] for k in ("model", "fit") if k in dflt}
+        if len(src) != 1:
+            raise ValueError(f"optics.peaks.edges {el}: needs exactly one of model= / fit=")
+        kr = e.get("kk_ref", dflt.get("kk_ref")) or {}
+        if not {"formula", "density"} <= set(kr):
+            raise ValueError(f"optics.peaks.edges {el}: needs kk_ref={{'formula','density'}} (the composition its peak model "
+                             f"was normalised to)")
+        norm = {"element": el, **src, "shift": float(e.get("shift", dflt.get("shift", 0.0))),
+                "kk_ref": {"formula": str(kr["formula"]), "density": float(kr["density"])}}
+        wh = e.get("which", dflt.get("which"))
+        norm["which"] = list(wh) if wh else None
+        for k in ("height", "pos_flex", "fwhm_flex"):
+            v = e.get(k, dflt.get(k, 0.0))
+            norm[k] = {a: float(b) for a, b in v.items()} if isinstance(v, dict) else float(v)
+        wf = norm["fwhm_flex"]
+        if any(x >= 1.0 for x in (wf.values() if isinstance(wf, dict) else [wf])):
+            raise ValueError("optics.peaks exact: fwhm_flex must be < 1 (the width stays positive)")
+        out.append(norm)
+    pk["edges"] = out
+    return pk
+
+
 def normalize_optics(o):
     """
     LayerSpec.optics → canonical dict (or None).  SLD(E) of the layer is
@@ -143,10 +189,13 @@ def normalize_optics(o):
     if pk:
         pk = dict(pk)
         bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
-                         "fwhm_flex", "window", "step", "exact", "reference", "kk_ref", "composition"}
+                         "fwhm_flex", "window", "step", "exact", "reference", "kk_ref", "composition", "edges"}
         if bad:
             raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
-        if ("model" in pk) == ("fit" in pk):
+        edges = pk.pop("edges", None)
+        if edges:
+            pk = _norm_edges(pk, edges)
+        elif ("model" in pk) == ("fit" in pk):
             raise ValueError("optics.peaks needs exactly one of model= / fit=")
         kk = pk.get("kk") or {}
         if not {"formula", "density"} <= set(kk):
@@ -162,15 +211,20 @@ def normalize_optics(o):
         else:
             pk.pop("reference", None)
         if pk.get("reference") == "composition":
-            kr = pk.get("kk_ref") or {}
-            if not {"formula", "density"} <= set(kr):
-                raise ValueError("optics.peaks reference='composition' needs kk_ref={'formula','density'} (the composition "
-                                 "the peak model was normalised to)")
             if not pk.get("exact"):
                 raise ValueError("optics.peaks reference='composition' needs exact=True")
-            pk["kk_ref"] = {"formula": str(kr["formula"]), "density": float(kr["density"])}
+            if pk.get("edges"):                                  # per-edge kk_ref (checked in _norm_edges)
+                pk.pop("kk_ref", None)
+            else:
+                kr = pk.get("kk_ref") or {}
+                if not {"formula", "density"} <= set(kr):
+                    raise ValueError("optics.peaks reference='composition' needs kk_ref={'formula','density'} (the composition "
+                                     "the peak model was normalised to)")
+                pk["kk_ref"] = {"formula": str(kr["formula"]), "density": float(kr["density"])}
         else:
             pk.pop("kk_ref", None)
+            if pk.get("edges"):
+                raise ValueError("optics.peaks.edges needs reference='composition' and exact=True")
         fc = pk.get("composition")
         if fc:                                                   # free density / stoichiometry (only stored when set)
             if pk.get("reference") != "composition" or not pk.get("exact") or not o.get("shared", True):
@@ -312,7 +366,8 @@ def optics_coefficients(o, layer):
     names += [f"{layer} - c:{m['name']}" for m in o["mix"]
               if isinstance(m["coef"], list) and m["coef"][3]]
     pk = o.get("peaks")
-    if pk and (pk["height"] or pk["pos_flex"] or pk["fwhm_flex"]):
+    if pk and (pk["height"] or pk["pos_flex"] or pk["fwhm_flex"] or pk.get("composition")
+               or any(e[k] for e in pk.get("edges") or [] for k in ("height", "pos_flex", "fwhm_flex"))):
         names.append(f"{layer} - peaks")        # placeholder: resolved to dh/dmu/dw per peak
     return names
 
@@ -559,15 +614,28 @@ def _norm_links(d):
         ps = [p for p in LINKABLE if p in ps]
         if ps:
             params[str(layer)] = ps
-    en = d.get("energies")
-    if en is not None:
-        fl = sorted({float(e) for e in en if not isinstance(e, dict)})
-        rg = [{"erange": sorted(float(x) for x in e["erange"])}
-              for e in en if isinstance(e, dict)]
-        en = fl + rg
+    en = _norm_energy_entries(d.get("energies"))
+    groups = d.get("groups")
+    if groups:
+        groups = {str(g): _norm_energy_entries(v) for g, v in groups.items()}
+        if any(not v for v in groups.values()):
+            raise ValueError("link groups: every group needs at least one energy")
+    else:
+        groups = None
     if not params and en is None:
         return None
-    return {"params": params, "energies": en}
+    out = {"params": params, "energies": en}
+    if groups:                                 # only stored when set: recipes without groups keep their physics hash
+        out["groups"] = groups
+    return out
+
+
+def _norm_energy_entries(en):
+    if en is None:
+        return None
+    fl = sorted({float(e) for e in en if not isinstance(e, dict)})
+    rg = [{"erange": sorted(float(x) for x in e["erange"])} for e in en if isinstance(e, dict)]
+    return fl + rg
 
 
 def link(r, layer, params=LINKABLE):
@@ -622,6 +690,23 @@ def link_energies(r, energies=None, erange=None):
         if erange is not None:
             es.append({"erange": [float(x) for x in erange]})
         cur["energies"] = es
+    out.links = _norm_links(cur)
+    return out
+
+
+def link_groups(r, groups=None):
+    """
+    Share the linked thickness / roughness only WITHIN groups of energies instead of across all of them: one parameter per
+    group (e.g. {"C": [{"erange": [270, 350]}], "O": [{"erange": [520, 560]}]} when the carbon- and oxygen-edge angle scans
+    sit at slightly different film thicknesses).  Optics coefficients (peaks, density, composition) stay shared by every
+    energy.  groups=None removes the grouping.  Needs links (see link) and covers all link energies, each in one group.
+    """
+    out = copy.deepcopy(r)
+    cur = copy.deepcopy(out.links) or {"params": {}, "energies": None}
+    if groups:
+        cur["groups"] = {str(g): list(v) for g, v in groups.items()}
+    else:
+        cur.pop("groups", None)
     out.links = _norm_links(cur)
     return out
 
@@ -808,6 +893,7 @@ OPS = {
     "link": link,
     "unlink": unlink,
     "link_energies": link_energies,
+    "link_groups": link_groups,
 }
 
 
@@ -1008,8 +1094,13 @@ def _fmt_optics(l):
         parts.append(f"+ {m['material']} x {m['name']} {_fmt_coef(m['coef'])}")
     pk = o.get("peaks")
     if pk:
-        src = pk.get("model") or f"fit {pk['fit']}"
-        fl = ", ".join(f"{k}={pk[k]}" for k in ("height", "pos_flex", "fwhm_flex") if pk[k])
+        if pk.get("edges"):
+            src = " + ".join(f"{e['element']}-edge {e.get('model') or 'fit ' + e['fit']}" for e in pk["edges"])
+            fl = ", ".join(f"{e['element']}: " + "/".join(f"{k}={e[k]}" for k in ("height", "pos_flex", "fwhm_flex") if e[k])
+                           for e in pk["edges"] if any(e[k] for k in ("height", "pos_flex", "fwhm_flex")))
+        else:
+            src = pk.get("model") or f"fit {pk['fit']}"
+            fl = ", ".join(f"{k}={pk[k]}" for k in ("height", "pos_flex", "fwhm_flex") if pk[k])
         parts.append(f"+ building block {src} ({pk['kk']['formula']} @ {pk['kk']['density']:g}; "
                      f"{fl or 'no free terms'}"
                      + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "")
@@ -1030,6 +1121,11 @@ def _fmt_links(lk):
           f"{len(en)} energies " + ", ".join(f"{e:g}" if not isinstance(e, dict)
                                              else f"{e['erange'][0]:g}–{e['erange'][1]:g}"
                                              for e in en))
+    gr = lk.get("groups")
+    if gr:
+        gs = "; ".join(f"{g}: " + ", ".join(f"{e:g}" if not isinstance(e, dict) else f"{e['erange'][0]:g}–{e['erange'][1]:g}"
+                                            for e in v) for g, v in gr.items())
+        ps += f" (one per group: {gs})"
     return f"shared across energies: {ps}  [global fit over {en}]"
 
 

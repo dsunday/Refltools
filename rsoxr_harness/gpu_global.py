@@ -34,9 +34,10 @@ class FastGlobalFitness:
         n = {len(l) for l in local}
         if len(n) != 1:
             raise ValueError(f"energies have different numbers of free parameters {n}")
-        names0 = [p.name for p in local[0]]
+        role = lambda n: n.split("@")[0]               # thickness shared per energy group: 'SOC - thick@C' / '@O' are the same role
+        names0 = [role(p.name) for p in local[0]]
         for e, l in zip(elist, local):
-            if [p.name for p in l] != names0:
+            if [role(p.name) for p in l] != names0:
                 raise ValueError(f"{e:g} eV free-parameter layout differs from {elist[0]:g} eV")
         self.idx = np.array([[gid[id(p)] for p in l] for l in local], dtype=np.int32)
         self.n_global = len(gparams)

@@ -170,7 +170,7 @@ class ExactOptics:
         pert = np.zeros_like(self.E)
         for p in self.peaks:
             n = p["name"]
-            h = p["h"] * rc
+            h = p["h"] * (rc[p.get("edge", 0)] if np.ndim(rc) else rc)       # rc: one ratio per edge (free composition)
             pert += ((c0 * h + v.get(f"dh:{n}", 0.0)) * self._g(x, p["mu"] + v.get(f"pos:{n}", 0.0), p["w"] + v.get(f"fw:{n}", 0.0))
                      - c0 * h * self._g(x, p["mu"], p["w"]))
         pert[0] = pert[-1] = 0.0
@@ -192,6 +192,24 @@ class ExactOptics:
             im += c * b
         pert = self.pert_np(vv, rc)
         return re + float(self.Mint[i] @ pert[1:-1]), im + float(pert[i])
+
+    def curve_np(self, v):
+        """(sld_real, sld_imag) on the whole KK grid for coefficient values v {key: float}: the same maths as `eval_np`
+        at every node (posterior envelopes, plots)."""
+        vv = self._vals(v)
+        c0 = vv.get("c:scale", 1.0)
+        rc = None
+        if self.comp is not None:
+            br, bi, rc = self.comp.base_np(*self._comp_np(vv))
+        else:
+            br, bi = (np.interp(self.E, self.base[:, 0], self.base[:, k]) for k in (1, 2))
+        re, im = c0 * np.asarray(br), c0 * np.asarray(bi)
+        for n, t in self.mixes:
+            c = vv.get(f"c:{n}", 0.0)
+            re = re + c * np.interp(self.E, t[:, 0], t[:, 1])
+            im = im + c * np.interp(self.E, t[:, 0], t[:, 2])
+        pert = self.pert_np(vv, rc)
+        return re + self.Mint @ pert[1:-1], im + pert
 
     # -- JAX ------------------------------------------------------------------------
     def _jax_static(self, energies):
@@ -230,7 +248,7 @@ class ExactOptics:
             rc = None
         for k, p in enumerate(self.peaks):
             n = p["name"]
-            hk = PH[k] if rc is None else PH[k] * rc                 # (P,) with composition, scalar otherwise
+            hk = PH[k] if rc is None else PH[k] * rc[:, self.peaks[k].get("edge", 0)]       # (P,) with composition, scalar otherwise
             h = c0 * hk + th.get(f"dh:{n}", 0.0)
             mu = PM[k] + th.get(f"pos:{n}", 0.0)
             w = PW[k] + th.get(f"fw:{n}", 0.0)
@@ -324,15 +342,26 @@ def coef_key(kind, name):
     return f"{kind}:{name}"
 
 
-def kk_grid(Ed, window=None, step=0.1, outer=OUTER_STEP):
-    """Energy nodes for the KK transforms: `step` over the data range (every data
-    energy is a node), `outer` eV outside, ending at the window edges (default
-    data range −20 / +30 eV, as the energy-scan fits)."""
+def kk_grid(Ed, window=None, step=0.1, outer=OUTER_STEP, gap=40.0):
+    """Energy nodes for the KK transforms: `step` over each cluster of data energies, `outer` eV between and outside them,
+    ending at the window edges (default data range −20 / +30 eV, as the energy-scan fits); every data energy is a node.  Data
+    energies more than `gap` eV apart form separate clusters (several edges, e.g. C K and O K, do not make the whole span
+    between them fine); one cluster is the original single-range grid."""
     Ed = np.asarray(sorted(set(float(e) for e in Ed)))
     lo, hi = window or (np.floor(Ed[0]) - 20.0, np.ceil(Ed[-1]) + 30.0)
-    f0, f1 = Ed[0] - 1.0, Ed[-1] + 1.0
-    parts = [[lo, hi], np.arange(f0, f1 + step / 2, step), Ed,
-             np.arange(lo, f0, outer), np.arange(f1, hi + outer / 2, outer)]
+    cl = [[Ed[0], Ed[0]]]
+    for e in Ed[1:]:
+        if e - cl[-1][1] > gap:
+            cl.append([e, e])
+        else:
+            cl[-1][1] = e
+    parts = [[lo, hi], Ed]
+    for a, b in cl:
+        parts.append(np.arange(a - 1.0, b + 1.0 + step / 2, step))
+    parts.append(np.arange(lo, cl[0][0] - 1.0, outer))
+    for (a0, b0), (a1, b1) in zip(cl[:-1], cl[1:]):
+        parts.append(np.arange(b0 + 1.0, a1 - 1.0, outer))
+    parts.append(np.arange(cl[-1][1] + 1.0, hi + outer / 2, outer))
     E = np.unique(np.round(np.concatenate([np.atleast_1d(p) for p in parts]), 6))
     E = E[(E >= lo) & (E <= hi)]
     keep = np.concatenate([[True], np.diff(E) > 1e-3])          # drop near-duplicates
@@ -444,6 +473,48 @@ def _f2(Z, E):
     return np.array([float(np.ravel(kd.coeffs_to_ASF(float(e), co[j]))[0]) for e, j in zip(np.atleast_1d(E), np.atleast_1d(i))])
 
 
+_K_NOMINAL = {6: 284.2, 7: 409.9, 8: 543.1, 9: 696.7}          # K-edge energies (eV) of C, N, O, F: where to look in f₂
+_K_EDGE_CACHE = {}
+
+
+def k_edge_energy(Z):
+    """Energy of the K-edge step of element Z in the tabulated f₂ (largest jump within −2.2 / +3.8 eV of the nominal edge)."""
+    if Z == 6:
+        return _carbon_k_edge()
+    if Z not in _K_NOMINAL:
+        raise ValueError(f"no K-edge table entry for Z={Z} (have {sorted(_K_NOMINAL)})")
+    if Z not in _K_EDGE_CACHE:
+        nom = _K_NOMINAL[Z]
+        Ef = np.arange(nom - 2.2, nom + 3.8, 0.01)
+        _K_EDGE_CACHE[Z] = float(Ef[int(np.argmax(np.diff(_f2(Z, Ef)))) + 1])
+    return _K_EDGE_CACHE[Z]
+
+
+def f2_pre(Z, E):
+    """Per-atom Henke f₂ on E and the same with the K shell extrapolated across the K edge (log-log fit below the edge, anchored
+    0.5 eV under it, the finite-width ramp of the tabulated edge being avoided) → (f2, f2_pre).  Carbon: fit range 240 eV →
+    edge−1; other elements 0.85·edge → edge−1."""
+    E = np.asarray(E, float)
+    f = _f2(Z, E)
+    Ea = k_edge_energy(Z) - 0.5
+    Ef = np.arange(240.0 if Z == 6 else 0.85 * Ea, Ea - 0.5, 1.0)
+    pw = np.polyfit(np.log(Ef), np.log(np.maximum(_f2(Z, Ef), 1e-12)), 1)[0]
+    below = float(_f2(Z, [Ea])[0])
+    return f, np.where(E < Ea, f, below * (E / Ea) ** pw)
+
+
+def edge_list(pk):
+    """The absorption edges of an optics.peaks spec as a list of dicts (element, model|fit, shift, kk_ref, which, height, pos_flex,
+    fwhm_flex, prefix): the recipe's `edges`, or the single legacy carbon edge from the top-level keys.  `prefix` is added to the
+    peak names of multi-edge layers ('C.', 'O.') so coefficient keys stay unique; the legacy form has none."""
+    if pk.get("edges"):
+        return [{**e, "prefix": f"{e['element']}."} for e in pk["edges"]]
+    ed = {k: pk[k] for k in ("model", "fit") if k in pk}
+    ed.update(element="C", shift=pk["shift"], kk_ref=pk.get("kk_ref"), which=pk.get("which"), height=pk["height"],
+              pos_flex=pk["pos_flex"], fwhm_flex=pk["fwhm_flex"], prefix="")
+    return [ed]
+
+
 def _carbon_k_edge():
     """Energy of the carbon K-edge step in the tabulated f₂ (largest jump between 282 and 288 eV)."""
     Ef = np.arange(282.0, 288.0, 0.01)
@@ -487,17 +558,47 @@ def henke_isld(formula, E):
     return out
 
 
-def carbon_ratio(pk):
-    """r_C = (ρ·n_C/M)/(ρ₀·n_C0/M₀): carbon atom density of the layer's composition relative to the composition the peak
-    model was normalised to (peaks.kk_ref); 1 unless reference == 'composition'."""
-    if pk.get("reference") != "composition" or pk.get("composition"):     # free composition: r_C is evaluated on the device
+def element_ratio(pk, ed):
+    """r = (ρ·n_el/M)/(ρ₀·n_el0/M₀) of the edge element `ed['element']`: its atom density in the layer's composition (pk['kk'])
+    relative to the composition its peak model was normalised to (ed['kk_ref']); 1 unless reference == 'composition'."""
+    if pk.get("reference") != "composition" or pk.get("composition"):     # free composition: ratios are evaluated on the device
         return 1.0
     import kkcalc.data as kd
+    Zel = {"C": 6, "N": 7, "O": 8, "F": 9}[ed["element"]]
 
-    def nc(c):
+    def nd(c):
         st = kd.ParseChemicalFormula(c["formula"])
-        return c["density"] * sum(n for Z, n in st if int(Z) == 6) / kd.calculate_FormulaMass(st)
-    return nc(pk["kk"]) / nc(pk["kk_ref"])
+        return c["density"] * sum(n for Z, n in st if int(Z) == Zel) / kd.calculate_FormulaMass(st)
+    return nd(pk["kk"]) / nd(ed["kk_ref"])
+
+
+def carbon_ratio(pk):
+    """r_C of a single-edge (carbon) layer: see `element_ratio`."""
+    return element_ratio(pk, edge_list(pk)[0])
+
+
+def henke_edges(formula, E, elements):
+    """Tabulated (Henke) absorption of a formula per unit density, in SLD units, split for the edge model: → (T_pre (E,), {el: D_el (E,)})
+    with T_pre the absorption with the K shell of every element in `elements` extrapolated across its edge, and D_el = that
+    element's own K-shell step (its tabulated f₂ minus the extrapolation) in the same units; T = T_pre + Σ D_el."""
+    import kkcalc.data as kd
+    E = np.asarray(E, float)
+    st = kd.ParseChemicalFormula(formula)
+    k = 6.02214076e23 / kd.calculate_FormulaMass(st) * 1e-24 * 2.8179403262e-5 * 1e6
+    tp = np.zeros_like(E)
+    D = {}
+    sym = {6: "C", 7: "N", 8: "O", 9: "F"}
+    for Z, n in st:
+        Z = int(Z)
+        if sym.get(Z) in elements:
+            f, fp = f2_pre(Z, E)
+            tp += k * n * fp
+            D[sym[Z]] = k * n * (f - fp)
+        else:
+            tp += k * n * _f2(Z, E)
+    for el in elements:
+        D.setdefault(el, np.zeros_like(E))
+    return tp, D
 
 
 def edge_step_and_peaks(m, E, shift):
@@ -521,23 +622,31 @@ def model_reference(project, pk, Ed, log=print):
     the formula's tabulated tails ∝ density; sld = density·a(E) + M_int·isld_int (grid response matrix + formula offsets,
     the escan convention).  Changing kk formula / density changes the optical constants (composition iteration).
     reference == 'composition': the baseline and edge step are replaced by the formula's tabulated absorption (see
-    `henke_isld`), the model's edge location / width shaping the step and the peaks scaled by `carbon_ratio`."""
+    `henke_edges`), each edge's location / width shaping its step and its peaks scaled by `element_ratio`; with several
+    edges (optics.peaks.edges, e.g. C K and O K) every edge contributes its own step and peaks."""
     from . import nexafs as NX
     from .kkresponse import response_arrays
-    m, shift0 = _peak_model(project, pk)
-    shift = shift0 + pk["shift"]
+    eds = edge_list(pk)
     E = kk_grid(Ed, pk["window"], pk["step"])
     f, d = pk["kk"]["formula"], pk["kk"]["density"]
     if pk.get("reference") == "composition":
-        T, Tp = henke_isld(f, E)
-        S, peaks = edge_step_and_peaks(m, E, shift)
-        rc = carbon_ratio(pk)
-        x = np.maximum(d * (Tp + (T - Tp) * S) + rc * peaks, 1e-3)
-        log(f"[optics] composition-derived levels: r_C = {rc:.4f}, pre-edge isld(E[0]) = {x[0]:.3f}, post-edge = {x[-1]:.3f}")
+        Tp, D = henke_edges(f, E, [e["element"] for e in eds])
+        x = d * Tp
+        msg = []
+        for ed in eds:
+            m, shift0 = _peak_model(project, ed)
+            S, peaks = edge_step_and_peaks(m, E, shift0 + ed["shift"])
+            rc = element_ratio(pk, ed)
+            x = x + d * D[ed["element"]] * S + rc * peaks
+            msg.append(f"r_{ed['element']} = {rc:.4f}")
+        x = np.maximum(x, 1e-3)
+        log(f"[optics] composition-derived levels: {', '.join(msg)}, pre-edge isld(E[0]) = {x[0]:.3f}, post-edge = {x[-1]:.3f}")
     else:
-        x = np.maximum(NX.evaluate(m, E + shift), 1e-3)
+        m, shift0 = _peak_model(project, pk)
+        x = np.maximum(NX.evaluate(m, E + shift0 + pk["shift"]), 1e-3)
     arr, info = response_arrays(os.path.join(project.path, "optics"), E, x, f, d, [E[0], E[-1]])
-    log(f"[optics] reference = building block {pk.get('model') or pk.get('fit')} ({f} @ {d:g}): {info}")
+    src = " + ".join(str(e.get("model") or e.get("fit")) for e in eds)
+    log(f"[optics] reference = building block {src} ({f} @ {d:g}): {info}")
     return np.column_stack([E, arr["s0"], arr["i0"]])
 
 
@@ -581,31 +690,42 @@ def component_tables(project, recipe, layer, energies=None, log=print):
     exact = None
     pk = o.get("peaks")
     if pk and pk.get("exact"):
-        m, shift0 = _peak_model(project, pk)
-        shift = shift0 + pk["shift"]
+        eds = edge_list(pk)
+        legacy = not pk.get("edges")
         E = kk_grid(Ed, pk["window"], pk["step"])
-        names = pk["which"] or [p["name"] for p in m["peaks"]]
-        have = {p["name"]: p for p in m["peaks"]}
-        miss = [n for n in names if n not in have]
-        if miss:
-            raise ValueError(f"layer {layer}: peaks {miss} not in the peak model (has {sorted(have)})")
         try:
             from .kkresponse import grid_matrix
             M, _ = grid_matrix(os.path.join(project.path, "optics"), E, pk["kk"]["formula"], [E[0], E[-1]])
         except ImportError:
             raise ValueError(f"layer {layer}: optics.peaks.exact needs the kkcalc fork (grid response matrix)") from None
-        rc = carbon_ratio(pk)                                      # 1 unless reference == 'composition'
-        pl = [{"name": n, "mu": float(have[n]["energy"]["value"]), "w": float(have[n]["width"]["value"]),
-               "h": float(have[n]["height"]["value"]) * rc} for n in names]
-        exact = ExactOptics(E, M[:, 1:-1], pl, shift, base,
+        pl, models = [], []                                        # exact peaks over all edges; per-edge model data
+        for k, ed in enumerate(eds):
+            m, shift0 = _peak_model(project, ed)
+            shift = shift0 + ed["shift"]
+            names = ed["which"] or [p["name"] for p in m["peaks"]]
+            have = {p["name"]: p for p in m["peaks"]}
+            miss = [n for n in names if n not in have]
+            if miss:
+                raise ValueError(f"layer {layer}: peaks {miss} not in the peak model of the {ed['element']} edge "
+                                 f"(has {sorted(have)})")
+            rc = element_ratio(pk, ed)                             # 1 unless reference == 'composition' (fixed formula)
+            models.append((ed, m, shift, names, have, rc))
+            for n in names:                                        # legacy: model axis + one shift; edges: peaks moved to the data axis
+                pl.append({"name": ed["prefix"] + n, "mu": float(have[n]["energy"]["value"]) - (0.0 if legacy else shift),
+                           "w": float(have[n]["width"]["value"]), "h": float(have[n]["height"]["value"]) * rc, "edge": k})
+        exact = ExactOptics(E, M[:, 1:-1], pl, models[0][2] if legacy else 0.0, base,
                             [(mm["name"], project.material_array(mm["material"])[:, :3]) for mm in o["mix"]],
                             o["shared"], keys=[], fixed={})
+        rcs = [m_[5] for m_ in models]
         free = pk.get("composition")
         if free:                                                   # free density / stoichiometry: n:<El>, rho coefficients
             from .free_composition import CompositionBase
-            S_, pks_ = edge_step_and_peaks(m, E, shift)
+            cedges = []
+            for ed, m, shift, names, have, rc in models:
+                S_, pks_ = edge_step_and_peaks(m, E, shift)
+                cedges.append({"element": ed["element"], "S": S_, "peaksum": pks_, "kk_ref": ed["kk_ref"]})
             exact.comp = CompositionBase(os.path.join(project.path, "optics"), E, [E[0], E[-1]], list(free["counts"]),
-                                         S_, pks_, M[:, 1:-1], pk["kk_ref"])
+                                         cedges, M[:, 1:-1])
             spec_of = lambda v: float(v) if not isinstance(v, (list, tuple)) else tuple(float(t) for t in v)
             start = {}
             for el, v in free["counts"].items():
@@ -615,18 +735,22 @@ def component_tables(project, recipe, layer, energies=None, log=print):
             d0 = free["density"]
             d0 = float(d0 if not isinstance(d0, (list, tuple)) else d0[2])
             nv = np.array([start[el] for el in exact.comp.symbols])
-            rc = float(exact.comp.base_np(nv, d0)[2])            # peak-height ranges are set at the starting composition
-        for n in names:
-            h, w = have[n]["height"]["value"] * rc, have[n]["width"]["value"]
-            hf, pf, wf = (_per_peak(pk[k], n) for k in ("height", "pos_flex", "fwhm_flex"))
-            hmax = h * (1.0 + hf)
-            for kind, rng in (("dh", hf * h), ("pos", pf), ("fw", wf * w)):
-                if rng:
-                    add(coef_key(kind, n), None, (-rng, rng, 0.0))
-            info[n] = {"energy": have[n]["energy"]["value"] - shift, "model_energy": have[n]["energy"]["value"],
-                       "width": w, "height": h, "height_frac": hf, "pos_flex": pf, "fwhm_flex": wf, "tangent_error": 0.0}
+            rcs = list(exact.comp.ratios_np(nv, d0))                # peak-height ranges are set at the starting composition
+        for (ed, m, shift, names, have, _), rc in zip(models, rcs):
+            for n in names:
+                h, w = have[n]["height"]["value"] * rc, have[n]["width"]["value"]
+                hf, pf, wf = (_per_peak(ed[k], n) for k in ("height", "pos_flex", "fwhm_flex"))
+                key = ed["prefix"] + n
+                for kind, rng in (("dh", hf * h), ("pos", pf), ("fw", wf * w)):
+                    if rng:
+                        add(coef_key(kind, key), None, (-rng, rng, 0.0))
+                info[key] = {"energy": have[n]["energy"]["value"] - shift, "model_energy": have[n]["energy"]["value"],
+                             "width": w, "height": h, "height_frac": hf, "pos_flex": pf, "fwhm_flex": wf, "tangent_error": 0.0,
+                             "edge": ed["element"]}
         tables = [(k, t) for k, t in tables if t is not None]
-        log(f"[optics] {layer}: exact Gaussian peaks ({len(names)}) on {E.size} KK nodes ({E[0]:g}–{E[-1]:g} eV)")
+        log(f"[optics] {layer}: exact Gaussian peaks ({len(pl)}"
+            + ("" if legacy else f"; edges {', '.join(e['element'] for e in eds)}")
+            + f") on {E.size} KK nodes ({E[0]:g}–{E[-1]:g} eV)")
         return {"tables": tables, "specs": specs, "peaks": info, "E": E, "exact": exact}
     if pk:
         m, shift0 = _peak_model(project, pk)
@@ -752,14 +876,18 @@ def free_composition_values(pk, values, layer):
     return {el: pick(v, f"n:{el}") for el, v in fc["counts"].items()}, pick(fc["density"], "rho")
 
 
-def free_carbon_ratio(pk, values, layer):
-    """r_C of a free-composition layer at the fitted counts / density (see `carbon_ratio`)."""
+def free_carbon_ratio(pk, values, layer, ed=None):
+    """r of a free-composition layer's edge element (default the single carbon edge) at the fitted counts / density (see
+    `element_ratio`); `ed` = an entry of `edge_list(pk)`."""
     import kkcalc.data as kd
+    ed = ed or edge_list(pk)[0]
+    el = ed["element"]
+    Zel = {"C": 6, "N": 7, "O": 8, "F": 9}[el]
     counts, rho = free_composition_values(pk, values, layer)
-    M = sum(n * float(kd.calculate_FormulaMass(kd.ParseChemicalFormula(el))) for el, n in counts.items())
-    st = kd.ParseChemicalFormula(pk["kk_ref"]["formula"])
-    ref = pk["kk_ref"]["density"] * sum(n for Z, n in st if int(Z) == 6) / kd.calculate_FormulaMass(st)
-    return (rho * counts.get("C", 0.0) / M) / ref if "C" in counts else 1.0
+    M = sum(n * float(kd.calculate_FormulaMass(kd.ParseChemicalFormula(e))) for e, n in counts.items())
+    st = kd.ParseChemicalFormula(ed["kk_ref"]["formula"])
+    ref = ed["kk_ref"]["density"] * sum(n for Z, n in st if int(Z) == Zel) / kd.calculate_FormulaMass(st)
+    return (rho * counts.get(el, 0.0) / M) / ref if el in counts else 1.0
 
 
 def effective_peaks(project, recipe, values):
@@ -768,7 +896,8 @@ def effective_peaks(project, recipe, values):
     values {parameter name: value}:  height = c_scale·h₀ + dh,  shift = dmu / height,
     ΔFWHM = dw / height  (the tangent terms carry height × shift).  Flags a position or
     FWHM change beyond its configured limit (the limit is on the coefficient bound, so a
-    small effective height can exceed it) and a first-order error above 5 %.
+    small effective height can exceed it) and a first-order error above 5 %.  Multi-edge layers list the peaks of every edge
+    under '<El>.<peak>'.
     → {layer: {peak: row}}
     """
     out = {}
@@ -776,37 +905,39 @@ def effective_peaks(project, recipe, values):
         pk = l.optics and l.optics.get("peaks")
         if not pk:
             continue
-        m, shift0 = _peak_model(project, pk)
-        names = pk["which"] or [p["name"] for p in m["peaks"]]
-        have = {p["name"]: p for p in m["peaks"]}
         sc = l.optics["scale"]
         c0 = values.get(f"{l.name} - c:scale", 1.0 if sc is None else (sc if isinstance(sc, float) else sc[2]))
         rows = {}
-        rcv = carbon_ratio(pk)
-        if pk.get("composition"):                                  # free composition: r_C from the fitted n:<El> / rho
-            rcv = free_carbon_ratio(pk, values, l.name)
-        for n in names:
-            p = have[n]
-            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"] * rcv
-            g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, n)}", 0.0))
-            heff = c0 * h + g("dh")
-            pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)
-            if pk.get("exact"):                                   # coefficients are the shift / FWHM change themselves
-                dmu_eff, dw_eff = g("pos"), g("fw")
-                rows[n] = {"energy": mu - shift0 - pk["shift"], "height_ref": c0 * h, "height": heff,
-                           "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff, "pos_flex": pf, "fwhm_flex": wf * w,
-                           "tangent_error": 0.0,
-                           "at_limit": bool((pf and abs(dmu_eff) > pf * 0.999) or (wf and abs(dw_eff) > wf * w * 0.999))}
-                continue
-            dmu_eff = g("dmu") / heff if abs(heff) > 1e-12 else np.nan
-            dw_eff = g("dw") / heff if abs(heff) > 1e-12 else np.nan
-            rows[n] = {"energy": mu - shift0 - pk["shift"], "height_ref": c0 * h, "height": heff,
-                       "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff,
-                       "pos_flex": pf, "fwhm_flex": wf * w,
-                       "tangent_error": tangent_error(mu, w, abs(dmu_eff) if np.isfinite(dmu_eff) else 0.0,
-                                                      abs(dw_eff) if np.isfinite(dw_eff) else 0.0),
-                       "at_limit": bool((pf and abs(dmu_eff) > pf * 1.001)
-                                        or (wf and abs(dw_eff) > wf * w * 1.001))}
+        for ed in edge_list(pk):
+            m, shift0 = _peak_model(project, ed)
+            names = ed["which"] or [p["name"] for p in m["peaks"]]
+            have = {p["name"]: p for p in m["peaks"]}
+            rcv = element_ratio(pk, ed)
+            if pk.get("composition"):                              # free composition: r from the fitted n:<El> / rho
+                rcv = free_carbon_ratio(pk, values, l.name, ed)
+            for n in names:
+                p = have[n]
+                key = ed["prefix"] + n
+                mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"] * rcv
+                g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, key)}", 0.0))
+                heff = c0 * h + g("dh")
+                pf, wf = _per_peak(ed["pos_flex"], n), _per_peak(ed["fwhm_flex"], n)
+                if pk.get("exact"):                               # coefficients are the shift / FWHM change themselves
+                    dmu_eff, dw_eff = g("pos"), g("fw")
+                    rows[key] = {"energy": mu - shift0 - ed["shift"], "height_ref": c0 * h, "height": heff,
+                                 "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff, "pos_flex": pf, "fwhm_flex": wf * w,
+                                 "tangent_error": 0.0,
+                                 "at_limit": bool((pf and abs(dmu_eff) > pf * 0.999) or (wf and abs(dw_eff) > wf * w * 0.999))}
+                    continue
+                dmu_eff = g("dmu") / heff if abs(heff) > 1e-12 else np.nan
+                dw_eff = g("dw") / heff if abs(heff) > 1e-12 else np.nan
+                rows[key] = {"energy": mu - shift0 - ed["shift"], "height_ref": c0 * h, "height": heff,
+                             "dmu": dmu_eff, "dwidth": dw_eff, "width": w + dw_eff,
+                             "pos_flex": pf, "fwhm_flex": wf * w,
+                             "tangent_error": tangent_error(mu, w, abs(dmu_eff) if np.isfinite(dmu_eff) else 0.0,
+                                                            abs(dw_eff) if np.isfinite(dw_eff) else 0.0),
+                             "at_limit": bool((pf and abs(dmu_eff) > pf * 1.001)
+                                              or (wf and abs(dw_eff) > wf * w * 1.001))}
         out[l.name] = rows
     return out
 

@@ -378,6 +378,18 @@ class FitProject:
             recipe.seed["runs"] = self._resolve_seed(recipe.seed)
         if recipe.links and recipe.links.get("energies") is not None:
             recipe.links["energies"] = self._resolve_link_energies(recipe.links["energies"])
+        if recipe.links and recipe.links.get("groups"):
+            recipe.links["groups"] = {g: self._resolve_link_energies(v) for g, v in recipe.links["groups"].items()}
+            lk = set(self.link_energy_list(recipe))
+            seen = {}
+            for g, v in recipe.links["groups"].items():
+                for e in v:
+                    if e in seen:
+                        raise ProjectError(f"{recipe.name}: {e:g} eV is in link groups '{seen[e]}' and '{g}'")
+                    seen[e] = g
+            if set(seen) != lk:
+                raise ProjectError(f"{recipe.name}: link groups must cover exactly the link energies "
+                                   f"(missing {sorted(lk - set(seen))}, extra {sorted(set(seen) - lk)})")
         errors, warnings = R.validate(recipe, known_materials=self.cfg["materials"])
         for o in recipe.overrides:
             if not any(abs(o["energy"] - e) < 1e-3 for e in self.energies):
@@ -690,32 +702,43 @@ class FitProject:
         n_free_indep = sum(len(o.varying_parameters()) for o in objs)
         shared = {}
         attr = {"thickness": "thick", "roughness": "rough"}
+        groups = (r.links or {}).get("groups")
+        if groups:                                             # thickness / roughness shared within a group of energies only
+            member_sets = [(f"@{g}", [i for i, e in enumerate(elist) if any(abs(e - x) < 1e-6 for x in v)])
+                           for g, v in groups.items()]
+        else:
+            member_sets = [("", list(range(len(elist))))]
+        members = {}
         for layer, ps in ((r.links or {}).get("params") or {}).items():
             for pn in ps:
-                slabs = []
-                for e, o in zip(elist, objs):
-                    hit = [c for c in o.model.structure if c.name == layer]
-                    if len(hit) != 1:
-                        raise ProjectError(f"{r.name} {e:g} eV: layer '{layer}' "
-                                           f"found {len(hit)}× in the structure")
-                    slabs.append(hit[0])
-                old = [getattr(sl, attr[pn]) for sl in slabs]
-                if not old[0].vary:
-                    continue                                   # fixed: nothing to share
-                lo, hi = float(old[0].bounds.lb), float(old[0].bounds.ub)
-                v0 = float(np.clip(np.median([p.value for p in old]), lo, hi))
-                sp = Parameter(v0, name=old[0].name, vary=True, bounds=(lo, hi))
-                for sl in slabs:
-                    setattr(sl, attr[pn], sp)
-                shared[(layer, pn)] = sp
+                for suffix, ix in member_sets:
+                    slabs = []
+                    for i in ix:
+                        e, o = elist[i], objs[i]
+                        hit = [c for c in o.model.structure if c.name == layer]
+                        if len(hit) != 1:
+                            raise ProjectError(f"{r.name} {e:g} eV: layer '{layer}' "
+                                               f"found {len(hit)}× in the structure")
+                        slabs.append(hit[0])
+                    old = [getattr(sl, attr[pn]) for sl in slabs]
+                    if not old[0].vary:
+                        continue                               # fixed: nothing to share
+                    lo, hi = float(old[0].bounds.lb), float(old[0].bounds.ub)
+                    v0 = float(np.clip(np.median([p.value for p in old]), lo, hi))
+                    sp = Parameter(v0, name=old[0].name + suffix, vary=True, bounds=(lo, hi))
+                    for sl in slabs:
+                        setattr(sl, attr[pn], sp)
+                    shared[(layer, pn + suffix)] = sp
+                    members[(layer, pn + suffix)] = len(ix)
         for (layer, key), sp in built["optics"]["shared"].items():
             shared[(layer, key)] = sp                        # shared optics coefficients
+            members[(layer, key)] = len(elist)
         gobj = GlobalObjective(objs)
         out = {"global_objective": gobj, "objectives": objs,
                "structures": [o.model.structure for o in objs],
                "models": [o.model for o in objs],
                "sample_names": [str(e) for e in elist], "energy_list": elist,
-               "shared_params": shared, "linked": True,
+               "shared_params": shared, "shared_members": members, "linked": True,
                "optics_info": built["optics"]["info"],
                "seed_report": built["seed_report"]}
         if check:
@@ -726,17 +749,23 @@ class FitProject:
     def _check_global(g, n_free_indep):
         """Parameter count, shared-object identity and χ² additivity."""
         N = len(g["energy_list"])
-        n_expected = n_free_indep - (N - 1) * len(g["shared_params"])
+        mem = g.get("shared_members") or {}
+        n_expected = n_free_indep - sum(mem.get(k, N) - 1 for k in g["shared_params"])
         n_actual = len(g["global_objective"].varying_parameters())
         if n_actual != n_expected:
             raise ProjectError(f"global parameter count {n_actual} != expected "
                                f"{n_expected} (linking failed)")
         attr = {"thickness": "thick", "roughness": "rough"}
         for (layer, pn), sp in g["shared_params"].items():
+            base = pn.split("@")[0]
             for st in g["structures"]:
                 c = [x for x in st if x.name == layer][0]
-                if pn in attr:
-                    if getattr(c, attr[pn]) is not sp:
+                if base in attr:
+                    mine = getattr(c, attr[base])
+                    if "@" in pn:                       # grouped: only the group's energies carry this parameter
+                        if mine.name == sp.name and mine is not sp:
+                            raise ProjectError(f"{layer} {pn} is not the shared parameter")
+                    elif mine is not sp:
                         raise ProjectError(f"{layer} {pn} is not the shared parameter")
                 elif not any(q is sp for q in getattr(c, "coefs", ())):
                     raise ProjectError(f"{layer} {pn} is not the shared coefficient")
