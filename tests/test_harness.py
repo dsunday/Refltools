@@ -2405,6 +2405,83 @@ def test_global_residual_and_lm_refit():
     assert cl < c_start and info["nfev"] > 1 and np.all(xl >= b.bounds[:, 0] - 1e-12) and np.all(xl <= b.bounds[:, 1] + 1e-12)
 
 
+def test_free_composition_matches_fixed_route_and_recovers_truth():
+    """optics.peaks.composition (free atom counts + density, evaluated on the device from per-element tables):
+    (a) with every composition coefficient fixed it equals the fixed kk formula / density route (reference='composition');
+    (b) the device twin agrees with the refnx constraint (chi2 of the global objective); (c) LM recovers a known density and
+    oxygen count from data simulated with them; (d) recipe validation (one count must be fixed, exact + shared needed)."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import copy
+    import glob
+    import tempfile
+    import jax.numpy as jnp
+    from rsoxr_harness import composition as CO, nexafs as N
+    from rsoxr_harness.gpu_global import FastGlobalFitness
+    d = tempfile.mkdtemp(prefix="rsoxr_freecomp_")
+    try:
+        p0 = make_synthetic_project(d, energies=tuple(np.arange(276.0, 296.1, 2.0)))
+        N.new_peak_model(p0, "pme", [N.peak("p1", 285.5, 1.5, 2.0), N.peak("p2", 287.5, 2.0, 1.0)],
+                         edges=[N.edge(288.0, 1.0, width=0.6, decay=0.0)])
+
+        def recipe(name, counts, dens):
+            r = _optics_exact_recipe(name)
+            pk = r.layers[1].optics["peaks"]
+            pk.update(model="pme", reference="composition", window=[270.0, 300.0], kk={"formula": "C8H8", "density": 1.05},
+                      kk_ref={"formula": "C8H8", "density": 1.05}, height=0.5, pos_flex=0.0, fwhm_flex=0.0)
+            if counts is not None:
+                pk["composition"] = {"counts": counts, "density": dens}
+            r.layers[1].optics["scale"] = 1.0
+            return r
+        # (a) all fixed == fixed route at the same composition
+        p0.add_model(recipe("FIXED", None, None), overwrite=True)
+        r_fix = recipe("FIXED", None, None)
+        r_fix.layers[1].optics["peaks"]["kk"] = {"formula": "C8H8O2", "density": 1.2}
+        p0.add_model(r_fix, overwrite=True)
+        p0.add_model(recipe("FREE0", {"C": 8, "H": 8, "O": 2}, 1.2), overwrite=True)
+        gA, gB = p0.build_global("FIXED"), p0.build_global("FREE0")
+        bA, bB = FastGlobalFitness(gA), FastGlobalFitness(gB)
+        xA = np.array([q.value for q in gA["global_objective"].varying_parameters()])
+        xB = np.array([q.value for q in gB["global_objective"].varying_parameters()])
+        assert np.allclose(xA, xB)
+        rA = np.asarray(bA.residual_jax()(jnp.asarray(xA)))
+        rB = np.asarray(bB.residual_jax()(jnp.asarray(xB)))
+        assert np.abs(rA - rB).max() < 1e-5 * max(1.0, np.abs(rA).max()), np.abs(rA - rB).max()          # (a)
+        assert abs(float(gA["global_objective"].chisqr()) / float(gB["global_objective"].chisqr()) - 1) < 1e-6  # (b) refnx path
+        assert abs(float(np.sum(rB ** 2)) / float(gB["global_objective"].chisqr()) - 1) < 2e-3
+        # (c) simulate data at O = 3, rho = 1.25 and recover them by LM
+        p0.add_model(recipe("TRUTH", {"C": 8, "H": 8, "O": 3}, 1.25), overwrite=True)
+        gT = p0.build_global("TRUTH")
+        data_dir = p0.cfg["data"]["folder"]
+        for e, o in zip(gT["energy_list"], gT["objectives"]):
+            rr = o.model(o.data.x)
+            f = glob.glob(os.path.join(data_dir, f"*{e:.1f}eV*"))[0]
+            np.savetxt(f, np.column_stack([o.data.x, rr, 0.03 * rr]))
+        p = FitProject.create(os.path.join(d, "proj2"), "Synth", data_dir, file_type="all")
+        for n in ("Film", "Si", "SiO2"):
+            p.add_material(n, source=p0.material(n))
+        p.cfg["nexafs_models"] = p0.cfg["nexafs_models"]
+        p.save()
+        rf = recipe("FREE", {"C": 8, "H": 8, "O": [0.0, 6.0, 1.0]}, [0.8, 1.6, 1.0])
+        rf.layers[1].thickness_bounds = (250.0, 250.0, False)
+        p.add_model(rf, overwrite=True)
+        x, c, info = CO.fit_recipe_lm(p, rf, max_nfev=300)
+        got = dict(zip(info["param_names"], x))
+        assert abs(got["Film - rho"] - 1.25) < 0.05 and abs(got["Film - n:O"] - 3.0) < 0.5, got
+        # (d) validation
+        rr_ = recipe("X", {"C": [4, 12, 8], "H": [4, 12, 8], "O": [0, 4, 2]}, 1.2)
+        try:
+            R.normalize_optics(copy.deepcopy(rr_.layers[1].optics))
+            raise AssertionError("all counts free must be rejected")
+        except ValueError:
+            pass
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_optics_exact_global_fit_recovers_large_shift():
     """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
     change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""

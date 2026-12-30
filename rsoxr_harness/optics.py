@@ -126,6 +126,7 @@ class ExactOptics:
         self.shared = bool(shared)
         self.keys = list(keys)                           # coefficient keys: 'c:scale', 'c:<mix>', 'dh:<p>', 'pos:<p>', 'fw:<p>'
         self.fixed = dict(fixed)                         # key -> value for the non-varying ones
+        self.comp = None                                 # free_composition.CompositionBase: n:<El> / rho coefficients
         self._cache = {}
 
     # -- static per-energy pieces -------------------------------------------------
@@ -155,16 +156,23 @@ class ExactOptics:
         o.update(v)
         return o
 
+    def _comp_np(self, v):
+        """(n (n_el,), rho) from coefficient values (free composition)."""
+        return np.array([v[f"n:{s}"] for s in self.comp.symbols], float), float(v["rho"])
+
     # -- NumPy (refnx constraint / reference) -------------------------------------
-    def pert_np(self, v):
+    def pert_np(self, v, rc=None):
         v = self._vals(v)
+        if rc is None:
+            rc = self.comp.base_np(*self._comp_np(v))[2] if self.comp is not None else 1.0
         c0 = v.get("c:scale", 1.0)
         x = self.E + self.shift
         pert = np.zeros_like(self.E)
         for p in self.peaks:
             n = p["name"]
-            pert += ((c0 * p["h"] + v.get(f"dh:{n}", 0.0)) * self._g(x, p["mu"] + v.get(f"pos:{n}", 0.0), p["w"] + v.get(f"fw:{n}", 0.0))
-                     - c0 * p["h"] * self._g(x, p["mu"], p["w"]))
+            h = p["h"] * rc
+            pert += ((c0 * h + v.get(f"dh:{n}", 0.0)) * self._g(x, p["mu"] + v.get(f"pos:{n}", 0.0), p["w"] + v.get(f"fw:{n}", 0.0))
+                     - c0 * h * self._g(x, p["mu"], p["w"]))
         pert[0] = pert[-1] = 0.0
         return pert
 
@@ -173,12 +181,16 @@ class ExactOptics:
         vv = self._vals(v)
         c0 = vv.get("c:scale", 1.0)
         br, bi, mr, mi, i = self.tab_at(e)
+        rc = None
+        if self.comp is not None:                                   # free composition: base optical constants from (n, rho)
+            s0, i0, rc = self.comp.base_np(*self._comp_np(vv))
+            br, bi = float(s0[i]), float(i0[i])
         re, im = c0 * br, c0 * bi
         for (n, _), a, b in zip(self.mixes, mr, mi):
             c = vv.get(f"c:{n}", 0.0)
             re += c * a
             im += c * b
-        pert = self.pert_np(vv)
+        pert = self.pert_np(vv, rc)
         return re + float(self.Mint[i] @ pert[1:-1]), im + float(pert[i])
 
     # -- JAX ------------------------------------------------------------------------
@@ -210,17 +222,28 @@ class ExactOptics:
         # peak heights / centres / widths as ARRAYS (not Python floats): scalars would be baked into the jaxpr as literals, so
         # every new density / formula (heights scale with the carbon atom density) would be a different program and recompile
         PH, PM, PW = (jnp.asarray(np.array([p[k] for p in self.peaks], float)) for k in ("h", "mu", "w"))
+        if self.comp is not None:                                   # free composition: base re / im and r_C from (n, rho)
+            nn = jnp.stack([jnp.broadcast_to(jnp.asarray(th[f"n:{sy}"], jnp.float64), (P,)) for sy in self.comp.symbols], axis=1)
+            rho = jnp.broadcast_to(jnp.asarray(th["rho"], jnp.float64), (P,))
+            cre, cim, rc = self.comp.base_jax(nn, rho, st["nodes"], st["Mrows"])        # (P, m), (P, m), (P,)
+        else:
+            rc = None
         for k, p in enumerate(self.peaks):
             n = p["name"]
-            h = c0 * PH[k] + th.get(f"dh:{n}", 0.0)
+            hk = PH[k] if rc is None else PH[k] * rc                 # (P,) with composition, scalar otherwise
+            h = c0 * hk + th.get(f"dh:{n}", 0.0)
             mu = PM[k] + th.get(f"pos:{n}", 0.0)
             w = PW[k] + th.get(f"fw:{n}", 0.0)
             g1 = jnp.exp(-0.5 * ((x[None, :] - jnp.reshape(mu, (-1, 1))) / (jnp.reshape(w, (-1, 1)) * sg)) ** 2)
             g0 = jnp.exp(-0.5 * ((x - PM[k]) / (PW[k] * sg)) ** 2)
-            pert = pert + jnp.reshape(h, (-1, 1)) * g1 - jnp.reshape(c0, (-1, 1)) * (PH[k] * g0)[None, :]
+            pert = pert + jnp.reshape(h, (-1, 1)) * g1 - jnp.reshape(c0 * hk, (-1, 1)) * g0[None, :]
         pert = pert.at[:, 0].set(0.0).at[:, -1].set(0.0)
-        re = c0[None, :] * st["br"][:, None] + (st["Mrows"] @ pert[:, 1:-1].T)
-        im = c0[None, :] * st["bi"][:, None] + pert[:, st["nodes"]].T
+        if self.comp is not None:
+            re = c0[None, :] * cre.T + (st["Mrows"] @ pert[:, 1:-1].T)
+            im = c0[None, :] * cim.T + pert[:, st["nodes"]].T
+        else:
+            re = c0[None, :] * st["br"][:, None] + (st["Mrows"] @ pert[:, 1:-1].T)
+            im = c0[None, :] * st["bi"][:, None] + pert[:, st["nodes"]].T
         for j, (n, _) in enumerate(self.mixes):
             c = jnp.broadcast_to(jnp.asarray(th.get(f"c:{n}", 0.0), jnp.float64), (P,))
             re = re + c[None, :] * st["mr"][:, j][:, None]
@@ -467,7 +490,7 @@ def henke_isld(formula, E):
 def carbon_ratio(pk):
     """r_C = (ρ·n_C/M)/(ρ₀·n_C0/M₀): carbon atom density of the layer's composition relative to the composition the peak
     model was normalised to (peaks.kk_ref); 1 unless reference == 'composition'."""
-    if pk.get("reference") != "composition":
+    if pk.get("reference") != "composition" or pk.get("composition"):     # free composition: r_C is evaluated on the device
         return 1.0
     import kkcalc.data as kd
 
@@ -475,6 +498,21 @@ def carbon_ratio(pk):
         st = kd.ParseChemicalFormula(c["formula"])
         return c["density"] * sum(n for Z, n in st if int(Z) == 6) / kd.calculate_FormulaMass(st)
     return nc(pk["kk"]) / nc(pk["kk_ref"])
+
+
+def edge_step_and_peaks(m, E, shift):
+    """(S(E), Σ peaks(E)) of a peak model on the data axis (E_model = E + shift): S = the model's single edge as a unit step
+    (erf, location / width), peaks = all model peaks at their fitted heights.  The shape ingredients of the composition-derived
+    reference."""
+    from . import nexafs as NX
+    if len(m["edges"]) != 1:
+        raise ValueError("reference='composition' needs a peak model with exactly one edge")
+    _tot, comp = NX.evaluate(m, E + shift, components=True)
+    ed = m["edges"][0]
+    S = 0.5 * (1.0 + _erf((E + shift - ed["location"]["value"]) * 2 * np.log(2) / ed["width"]["value"]))
+    names = {p["name"] for p in m["peaks"]}
+    peaks = sum((v for k, v in comp.items() if k in names), np.zeros_like(E))
+    return S, peaks
 
 
 def model_reference(project, pk, Ed, log=print):
@@ -491,14 +529,9 @@ def model_reference(project, pk, Ed, log=print):
     E = kk_grid(Ed, pk["window"], pk["step"])
     f, d = pk["kk"]["formula"], pk["kk"]["density"]
     if pk.get("reference") == "composition":
-        _tot, comp = NX.evaluate(m, E + shift, components=True)
         T, Tp = henke_isld(f, E)
-        if len(m["edges"]) != 1:
-            raise ValueError("reference='composition' needs a peak model with exactly one edge")
-        ed = m["edges"][0]
-        S = 0.5 * (1.0 + _erf((E + shift - ed["location"]["value"]) * 2 * np.log(2) / ed["width"]["value"]))
+        S, peaks = edge_step_and_peaks(m, E, shift)
         rc = carbon_ratio(pk)
-        peaks = sum((v for k, v in comp.items() if any(k == p["name"] for p in m["peaks"])), np.zeros_like(E))
         x = np.maximum(d * (Tp + (T - Tp) * S) + rc * peaks, 1e-3)
         log(f"[optics] composition-derived levels: r_C = {rc:.4f}, pre-edge isld(E[0]) = {x[0]:.3f}, post-edge = {x[-1]:.3f}")
     else:
@@ -529,7 +562,7 @@ def component_tables(project, recipe, layer, energies=None, log=print):
     Ed = sorted(set(float(e) for e in (project.energies if energies is None else energies))
                 | set(float(e) for e in project.energies))
     base = project.material_array(l.material)[:, :3]
-    if o.get("peaks") and o["peaks"].get("reference") in ("model", "composition"):
+    if o.get("peaks") and o["peaks"].get("reference") in ("model", "composition") and not o["peaks"].get("composition"):
         base = model_reference(project, o["peaks"], Ed, log=log)
     tables, specs = [], {}
 
@@ -567,6 +600,22 @@ def component_tables(project, recipe, layer, energies=None, log=print):
         exact = ExactOptics(E, M[:, 1:-1], pl, shift, base,
                             [(mm["name"], project.material_array(mm["material"])[:, :3]) for mm in o["mix"]],
                             o["shared"], keys=[], fixed={})
+        free = pk.get("composition")
+        if free:                                                   # free density / stoichiometry: n:<El>, rho coefficients
+            from .free_composition import CompositionBase
+            S_, pks_ = edge_step_and_peaks(m, E, shift)
+            exact.comp = CompositionBase(os.path.join(project.path, "optics"), E, [E[0], E[-1]], list(free["counts"]),
+                                         S_, pks_, M[:, 1:-1], pk["kk_ref"])
+            spec_of = lambda v: float(v) if not isinstance(v, (list, tuple)) else tuple(float(t) for t in v)
+            start = {}
+            for el, v in free["counts"].items():
+                add(coef_key("n", el), None, spec_of(v))
+                start[el] = float(v if not isinstance(v, (list, tuple)) else v[2])
+            add("rho", None, spec_of(free["density"]))
+            d0 = free["density"]
+            d0 = float(d0 if not isinstance(d0, (list, tuple)) else d0[2])
+            nv = np.array([start[el] for el in exact.comp.symbols])
+            rc = float(exact.comp.base_np(nv, d0)[2])            # peak-height ranges are set at the starting composition
         for n in names:
             h, w = have[n]["height"]["value"] * rc, have[n]["width"]["value"]
             hf, pf, wf = (_per_peak(pk[k], n) for k in ("height", "pos_flex", "fwhm_flex"))
@@ -695,6 +744,24 @@ def attach_recipe_optics(project, recipe, objectives, energies, log=print):
 # ---------------------------------------------------------------------------
 # reporting
 # ---------------------------------------------------------------------------
+def free_composition_values(pk, values, layer):
+    """({El: count}, density) of a free-composition layer from fitted coefficient values {parameter name: value} (the
+    fixed ones from the recipe)."""
+    fc = pk["composition"]
+    pick = lambda spec, key: float(values.get(f"{layer} - {key}", spec if not isinstance(spec, list) else spec[2]))
+    return {el: pick(v, f"n:{el}") for el, v in fc["counts"].items()}, pick(fc["density"], "rho")
+
+
+def free_carbon_ratio(pk, values, layer):
+    """r_C of a free-composition layer at the fitted counts / density (see `carbon_ratio`)."""
+    import kkcalc.data as kd
+    counts, rho = free_composition_values(pk, values, layer)
+    M = sum(n * float(kd.calculate_FormulaMass(kd.ParseChemicalFormula(el))) for el, n in counts.items())
+    st = kd.ParseChemicalFormula(pk["kk_ref"]["formula"])
+    ref = pk["kk_ref"]["density"] * sum(n for Z, n in st if int(Z) == 6) / kd.calculate_FormulaMass(st)
+    return (rho * counts.get("C", 0.0) / M) / ref if "C" in counts else 1.0
+
+
 def effective_peaks(project, recipe, values):
     """
     Effective building-block peaks of every optics layer from fitted coefficient
@@ -715,9 +782,12 @@ def effective_peaks(project, recipe, values):
         sc = l.optics["scale"]
         c0 = values.get(f"{l.name} - c:scale", 1.0 if sc is None else (sc if isinstance(sc, float) else sc[2]))
         rows = {}
+        rcv = carbon_ratio(pk)
+        if pk.get("composition"):                                  # free composition: r_C from the fitted n:<El> / rho
+            rcv = free_carbon_ratio(pk, values, l.name)
         for n in names:
             p = have[n]
-            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"] * carbon_ratio(pk)
+            mu, w, h = p["energy"]["value"], p["width"]["value"], p["height"]["value"] * rcv
             g = lambda kind: float(values.get(f"{l.name} - {coef_key(kind, n)}", 0.0))
             heff = c0 * h + g("dh")
             pf, wf = _per_peak(pk["pos_flex"], n), _per_peak(pk["fwhm_flex"], n)

@@ -109,6 +109,11 @@ def normalize_optics(o):
                          "kk_ref" {"formula","density"} = the composition the peak model was normalised to (required; exact
                          peaks only).  Density and stoichiometry then move the pre-/post-edge isld and the real part;
                          use it as stage 2 after an assumed-composition (reference="model") fit,
+                "composition": {"counts": {El: n | [lo, hi, start]}, "density": rho | [lo, hi, start]}  FREE density /
+                         stoichiometry (reference='composition', exact=True, shared): the atom counts and the density are fit
+                         coefficients ('n:<El>', 'rho'); the optical constants are evaluated on the device from cached
+                         per-element tables (rsoxr_harness.free_composition); fix at least one count (only ratios matter).
+                         Without this key the fixed kk formula / density route is used (unchanged),
                 "exact": False (default) = first-order position / FWHM terms (coefficients dmu = height·shift, dw);
                          True = exact Gaussian peaks, nonlinear: coefficients pos:<peak> (shift, ± pos_flex eV) and
                          fw:<peak> (FWHM change, ± fwhm_flex·FWHM; fraction < 1), dh:<peak> as above — no tangent
@@ -138,7 +143,7 @@ def normalize_optics(o):
     if pk:
         pk = dict(pk)
         bad = set(pk) - {"model", "fit", "shift", "kk", "which", "height", "pos_flex",
-                         "fwhm_flex", "window", "step", "exact", "reference", "kk_ref"}
+                         "fwhm_flex", "window", "step", "exact", "reference", "kk_ref", "composition"}
         if bad:
             raise ValueError(f"unknown optics.peaks key(s) {sorted(bad)}")
         if ("model" in pk) == ("fit" in pk):
@@ -166,6 +171,26 @@ def normalize_optics(o):
             pk["kk_ref"] = {"formula": str(kr["formula"]), "density": float(kr["density"])}
         else:
             pk.pop("kk_ref", None)
+        fc = pk.get("composition")
+        if fc:                                                   # free density / stoichiometry (only stored when set)
+            if pk.get("reference") != "composition" or not pk.get("exact") or not o.get("shared", True):
+                raise ValueError("optics.peaks.composition needs reference='composition', exact=True and shared coefficients")
+            if not isinstance(fc, dict) or not fc.get("counts") or "density" not in fc:
+                raise ValueError("optics.peaks.composition = {'counts': {El: n | [lo, hi, start]}, 'density': rho | [lo, hi, start]}")
+
+            def _spec(v, what):
+                if isinstance(v, (list, tuple)):
+                    if len(v) != 3 or not (float(v[0]) < float(v[1])) or not (float(v[0]) <= float(v[2]) <= float(v[1])):
+                        raise ValueError(f"composition {what}: [lo, hi, start] with lo < hi and start inside, got {list(v)}")
+                    return [float(t) for t in v]
+                return float(v)
+            counts = {str(k): _spec(v, f"count {k}") for k, v in fc["counts"].items()}
+            if all(isinstance(v, list) for v in counts.values()):
+                raise ValueError("optics.peaks.composition: fix at least one atom count (only the ratios n_i/n_j and the density "
+                                 "matter; scaling all counts is degenerate)")
+            pk["composition"] = {"counts": counts, "density": _spec(fc["density"], "density")}
+        else:
+            pk.pop("composition", None)
         if pk.get("exact"):                       # only stored when set: recipes without it keep their physics hash
             pk["exact"] = True
         else:
@@ -990,7 +1015,9 @@ def _fmt_optics(l):
                      + (f"; shift {pk['shift']:+g} eV" if pk["shift"] else "")
                      + ("; exact nonlinear peaks" if pk.get("exact") else "")
                      + ("; reference = building block itself" if pk.get("reference") == "model" else "")
-                     + ("; reference = building block with composition-derived levels" if pk.get("reference") == "composition" else "") + ")")
+                     + ("; reference = building block with composition-derived levels" if pk.get("reference") == "composition" else "")
+                     + ("; FREE composition " + ", ".join(f"{k}={v}" for k, v in pk["composition"]["counts"].items())
+                        + f", rho={pk['composition']['density']}" if pk.get("composition") else "") + ")")
     parts.append("coefficients " + ("shared across energies (global fit)" if o["shared"]
                                     else "per energy"))
     return "; ".join(parts)

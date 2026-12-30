@@ -154,6 +154,15 @@ LayerSpec("TopLayer", "TopRef", 30, 4, (20, 40, True), (1, 8, True), optics={
   (C K step shaped by the peak model's edge location/width), peaks scaled by carbon atom density vs `kk_ref`; density and
   stoichiometry then move the pre/post-edge levels (Si ≈ 80 % of the 270 eV level). Fix `c:scale` = 1. Test
   `test_optics_reference_composition_levels`. Brewer4 example: `Harness_Brewer4_BuildingBlock/scripts/08–10`.
+  **Free composition (2026-12-30, opt-in, the fixed route above is unchanged):** `peaks.composition = {"counts": {"Si": [2, 12, 8],
+  "C": 18, "O": [8, 28, 16], "H": 2}, "density": [1.2, 1.8, 1.5]}` (number = fixed, [lo, hi, start] = fitted; needs
+  `reference="composition"`, `exact`, shared coefficients, and `kk_ref`; fix at least one count, e.g. C, since only ratios
+  and ρ matter). Counts and ρ become coefficients `n:<El>`, `rho` of the layer, evaluated inside the jitted model from cached
+  per-element tables (`rsoxr_harness/free_composition.py`; the kkcalc offsets are exactly linear in the counts so kkcalc runs once
+  per element) — no CPU work or recompile per composition. Works with `run fit` and `composition.fit_recipe_lm`; NUTS/JAXNS
+  refuse exact layers. `composition.report_composition(p, model, layer)` → fitted counts / density / mass fractions / r_C. Carbon-edge data
+  alone leave a broad composition valley (Brewer4: Si 6–8, C 14–22, O 12–16 within 2 % of χ²) — expect large correlated
+  uncertainties; the O edge breaks the degeneracy. Test `test_free_composition_matches_fixed_route_and_recovers_truth`.
 - Density × heights is bilinear and not supported: `scale` multiplies the reference table, the
   `dh` terms are absolute isld units. Blend: a·A + b·B (report ρ = a+b, φ = a/(a+b)).
 - The job prints the effective peaks after the fit (height ref→fit, shift, ΔFWHM, flags

@@ -174,3 +174,24 @@ def derive_composition_model(project, parent, layer, new_name, formula, density,
     return project.derive(parent, new_name, [{"op": "set_layer", "layer": layer, "optics": o}],
                           description=description or f"{parent} with {layer} composition {formula} @ {density:.4f}",
                           overwrite=True, **kw)
+
+
+def report_composition(project, model, layer, values=None):
+    """Fitted composition of a free-composition layer: from the stored best fit of `model` (or `values`, {parameter name: value}).
+    → dict(counts {El: n}, density, formula, mass_fraction {El: w}, carbon_ratio r_C)."""
+    from .optics import free_composition_values, free_carbon_ratio
+    import kkcalc.data as kd
+    recipe = project.get_model(model) if isinstance(model, str) else model
+    pk = recipe.layer(layer).optics["peaks"]
+    if not pk.get("composition"):
+        raise ValueError(f"layer '{layer}' has no free composition (optics.peaks.composition)")
+    if values is None:
+        from . import analysis as A
+        pt = A.param_table(project.h5_path, project.sample_name, [recipe.name])
+        pt = pt[pt.energy == pt.energy.min()]
+        values = dict(zip(pt.param, pt.value))
+    counts, rho = free_composition_values(pk, values, layer)
+    mass = {el: n * float(kd.calculate_FormulaMass(kd.ParseChemicalFormula(el))) for el, n in counts.items()}
+    tot = sum(mass.values())
+    return {"counts": counts, "density": rho, "formula": "".join(f"{el}{n:.2f}".rstrip("0").rstrip(".") for el, n in counts.items()),
+            "mass_fraction": {el: m / tot for el, m in mass.items()}, "carbon_ratio": free_carbon_ratio(pk, values, layer)}
