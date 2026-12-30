@@ -79,7 +79,8 @@ class CompositionBase:
         self.Aends = np.array([o[1] for o in offs])                  # (n_el, 2)
         self.S = np.array([np.asarray(ed["S"], float) for ed in edges])                  # (n_edges, N)
         self.peaksum = np.array([np.asarray(ed["peaksum"], float) for ed in edges])      # (n_edges, N)
-        self.D = np.array([self.F2[i] - self.F2pre[i] for i in self.edge_el])            # (n_edges, N) per-atom edge step of the element
+        from .optics import f2_step
+        self.D = np.array([f2_step(self.Z[i], self.E) for i in self.edge_el])             # (n_edges, N) per-atom K-shell step (continuous, see f2_step)
         self.Mint = np.asarray(Mint, float)                          # (N, N-2)
         self.kk_refs = [dict(ed["kk_ref"]) for ed in edges]
         self.rc0 = np.array([self._ref_density(ed["kk_ref"], ed["element"]) for ed in edges])    # (n_edges,)

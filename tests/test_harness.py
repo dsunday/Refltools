@@ -2622,6 +2622,8 @@ def test_multi_edge_building_block_and_link_groups():
         pre, pkc = im_[np.argmin(abs(Eg - 280.0))], im_[np.argmin(abs(Eg - 285.5))]
         preO, pkO = im_[np.argmin(abs(Eg - 524.0))], im_[np.argmin(abs(Eg - 530.5))]
         assert pkc > 1.5 * pre and pkO > 1.5 * preO, (pre, pkc, preO, pkO)
+        sel = (Eg > 541.0) & (Eg < 545.0)              # the tabulated O K edge (≈543.0 eV) lies ABOVE this model's step: no jump there
+        assert np.abs(np.diff(im_[sel])).max() < 0.3 and np.abs(np.diff(re_[sel])).max() < 0.3, np.abs(np.diff(im_[sel])).max()
         # (d) LM recovers O = 3, rho = 1.25 from data over both edges
         p0.add_model(recipe("TRUTH", {"C": 8, "H": 8, "O": 3}, 1.25), overwrite=True)
         gT = p0.build_global("TRUTH")

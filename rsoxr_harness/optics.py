@@ -503,6 +503,23 @@ def f2_pre(Z, E):
     return f, np.where(E < Ea, f, below * (E / Ea) ** pw)
 
 
+def f2_step(Z, E):
+    """Per-atom K-shell step of element Z as a CONTINUOUS function of E: (post-edge f₂ continued below the edge) − (pre-edge f₂ continued
+    above it).  The tabulated f₂ − f₂_pre vanishes below the tabulated edge and jumps at it; multiplied by the building block's own
+    edge step S(E) — which can sit below the tabulated edge (the O K step of a fitted peak model lies ~4 eV under Henke's 543.1 eV) —
+    that jump would appear as a spurious spike at the tabulated edge.  Above edge+3 eV the tabulated f₂ is used as is; below, a
+    log-log continuation of the post-edge f₂ (fitted over edge+3 … edge+40 eV) anchored at edge+3 eV."""
+    E = np.asarray(E, float)
+    f, fp = f2_pre(Z, E)
+    Ek = k_edge_energy(Z)
+    a = Ek + 3.0
+    Ef = np.arange(a, Ek + 40.0, 1.0)
+    pw = np.polyfit(np.log(Ef), np.log(np.maximum(_f2(Z, Ef), 1e-12)), 1)[0]
+    anchor = float(_f2(Z, [a])[0])
+    post = np.where(E >= a, f, anchor * (E / a) ** pw)
+    return post - fp
+
+
 def edge_list(pk):
     """The absorption edges of an optics.peaks spec as a list of dicts (element, model|fit, shift, kk_ref, which, height, pos_flex,
     fwhm_flex, prefix): the recipe's `edges`, or the single legacy carbon edge from the top-level keys.  `prefix` is added to the
@@ -593,7 +610,7 @@ def henke_edges(formula, E, elements):
         if sym.get(Z) in elements:
             f, fp = f2_pre(Z, E)
             tp += k * n * fp
-            D[sym[Z]] = k * n * (f - fp)
+            D[sym[Z]] = k * n * f2_step(Z, E)
         else:
             tp += k * n * _f2(Z, E)
     for el in elements:
