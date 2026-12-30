@@ -446,11 +446,12 @@ def henke_isld(formula, E):
         tot += f
         if Z == 6:
             Ek = _carbon_k_edge()
-            Ef = np.arange(240.0, Ek - 1.0, 1.0)
+            Ea = Ek - 0.5                                    # anchor well below the (finite-width) edge ramp
+            Ef = np.arange(240.0, Ea - 0.5, 1.0)
             pw = np.polyfit(np.log(Ef), np.log(np.maximum(_f2(6, Ef), 1e-12)), 1)[0]      # log-log slope below the edge
-            below = float(_f2(6, [Ek - 0.01])[0])
-            ext = n * below * (E / (Ek - 0.01)) ** pw
-            pre += np.where(E < Ek, f, ext)
+            below = float(_f2(6, [Ea])[0])
+            ext = n * below * (E / Ea) ** pw
+            pre += np.where(E < Ea, f, ext)
         else:
             pre += f
     out = (k * tot, k * pre)

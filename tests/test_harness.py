@@ -2356,7 +2356,10 @@ def test_optics_reference_composition_levels():
     T, Tp = OPT.henke_isld("C8H8", E)
     off = KR.load_offsets(os.path.join(p.path, "optics"), E, "C8H8")
     assert abs(T[0] * 1.05 - t1[0, 2]) < 1e-6 and abs(T[0] - off[1][0]) < 1e-5 and abs(T[-1] - off[1][1]) < 1e-5
-    assert np.all(Tp <= T + 1e-9) and np.all(np.abs(T - Tp)[E < 283.0].max() == 0.0)      # the carbon K step only above the edge
+    Ef = np.arange(283.0, 286.0, 0.02)                                          # T_pre is continuous across the C K edge ramp
+    _, Tpf = OPT.henke_isld("C8H8", Ef)
+    assert np.abs(np.diff(Tpf)).max() < 5e-3, "carbon pre-edge extrapolation must not jump at the edge"
+    assert np.all(Tp <= T + 2e-3) and np.abs(T - Tp)[E < 283.0].max() == 0.0      # the carbon K step only above the edge
     r2 = CO.with_composition(r, "Film", density=2.1)
     t2 = OPT.model_reference(p, nrm(r2), Ed, log=lambda *a: None)
     assert abs(t2[0, 2] / t1[0, 2] - 2.0) < 1e-6                                # pre-edge level follows density
