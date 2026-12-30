@@ -207,14 +207,17 @@ class ExactOptics:
         x = jnp.asarray(self.E + self.shift)
         pert = jnp.zeros((P, x.shape[0]), jnp.float64)
         sg = 1.0 / FWHM2SIG
-        for p in self.peaks:
+        # peak heights / centres / widths as ARRAYS (not Python floats): scalars would be baked into the jaxpr as literals, so
+        # every new density / formula (heights scale with the carbon atom density) would be a different program and recompile
+        PH, PM, PW = (jnp.asarray(np.array([p[k] for p in self.peaks], float)) for k in ("h", "mu", "w"))
+        for k, p in enumerate(self.peaks):
             n = p["name"]
-            h = c0 * p["h"] + th.get(f"dh:{n}", 0.0)
-            mu = p["mu"] + th.get(f"pos:{n}", 0.0)
-            w = p["w"] + th.get(f"fw:{n}", 0.0)
+            h = c0 * PH[k] + th.get(f"dh:{n}", 0.0)
+            mu = PM[k] + th.get(f"pos:{n}", 0.0)
+            w = PW[k] + th.get(f"fw:{n}", 0.0)
             g1 = jnp.exp(-0.5 * ((x[None, :] - jnp.reshape(mu, (-1, 1))) / (jnp.reshape(w, (-1, 1)) * sg)) ** 2)
-            g0 = jnp.exp(-0.5 * ((x - p["mu"]) / (p["w"] * sg)) ** 2)
-            pert = pert + jnp.reshape(h, (-1, 1)) * g1 - jnp.reshape(c0, (-1, 1)) * (p["h"] * g0)[None, :]
+            g0 = jnp.exp(-0.5 * ((x - PM[k]) / (PW[k] * sg)) ** 2)
+            pert = pert + jnp.reshape(h, (-1, 1)) * g1 - jnp.reshape(c0, (-1, 1)) * (PH[k] * g0)[None, :]
         pert = pert.at[:, 0].set(0.0).at[:, -1].set(0.0)
         re = c0[None, :] * st["br"][:, None] + (st["Mrows"] @ pert[:, 1:-1].T)
         im = c0[None, :] * st["bi"][:, None] + pert[:, st["nodes"]].T

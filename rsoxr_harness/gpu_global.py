@@ -75,6 +75,9 @@ class FastGlobalFitness:
         from jax import vmap
         import gpu_reflect as GR
         mb, idx_j = self.mb, self._idx_j
+        # the un-jitted scatter: a nested jit keeps its closed-over arrays inside its own jaxpr, out of reach of the hoisting
+        # in `lm_fit` (every new density / formula would then be a new compiled program)
+        scatter = getattr(mb._scatter_fn, "__wrapped__", mb._scatter_fn)
         m = mb._mask_gpu
         smear, log = mb.use_smearing, mb.use_log
         if smear:
@@ -96,7 +99,7 @@ class FastGlobalFitness:
 
         def residual(x):
             pop = jnp.transpose(x[None, :][:, idx_j], (1, 0, 2))             # (E, 1, n_free)
-            layers, scale, bkg = mb._scatter_fn(pop)
+            layers, scale, bkg = scatter(pop)
             r = vmap(one, in_axes=(0, None, 0, 0, 0, 0, 0, 0))(q, combo, y, ye, m, layers[:, 0], scale[:, 0], bkg[:, 0])
             return r.reshape(-1)
         return residual
