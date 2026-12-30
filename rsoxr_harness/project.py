@@ -883,6 +883,12 @@ class FitProject:
         d = os.path.join(self.dir("uncertainty"), sample or self.sample_name, model)
         return os.path.join(d, f"{method}_{float(energy):.2f}eV.npz")
 
+    def gunc_path(self, model, method, sample=None):
+        """Posterior of an energy-LINKED model sampled in one parameter space over all its energies (global_sampling);
+        the per-energy `unc_path` files are not touched."""
+        d = os.path.join(self.dir("uncertainty"), sample or self.sample_name, model)
+        return os.path.join(d, f"{method}_global.npz")
+
 
 def load_best(project, model, energies=None, criteria="best", h5=None,
               sample=None, verbose=False):

@@ -24,7 +24,10 @@ def run_job(project_path, job_id):
         if job["kind"] == "fit":
             outputs = _run_fit(project, job)
         elif job["kind"] in ("nuts", "jaxns"):
-            outputs = _run_sampling(project, job)
+            if project.get_model(job["models"][0]).is_linked:
+                outputs = _run_global_sampling(project, job)      # energy-linked: one parameter space, global_sampling.py
+            else:
+                outputs = _run_sampling(project, job)
         elif job["kind"] == "stoich":
             outputs = _run_stoich(project, job)
         elif job["kind"] == "escan":
@@ -434,6 +437,61 @@ def _run_sampling(project, job):
         print(f"[harness] {method} {model} {e:g} eV done in {elapsed:.0f}s: "
               + ", ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
                           for k, v in stats.items()), flush=True)
+    return outputs
+
+
+def _run_global_sampling(project, job):
+    """NUTS / JAXNS of an energy-linked model (all its energies, shared parameters sampled once).  Adjacent to
+    `_run_sampling`, which keeps serving the per-energy models; see global_sampling.py."""
+    from Plotting_Refl import save_mcmc, save_jaxns
+    from . import global_sampling as GS
+    method = job["kind"]
+    from .lm import enable_compile_cache
+    enable_compile_cache()
+    p = dict(job["params"])
+    p.pop("h5", None), p.pop("sample", None)
+    force = p.pop("force", False)
+    criteria = p.pop("criteria", "best")
+    normalize = p.pop("normalize", True)
+    model = job["models"][0]
+    ns = project.sample_name
+    path = project.gunc_path(model, method, ns)
+    if os.path.exists(path) and not force:
+        print(f"[harness] cached, skipping: {path} (use --force to rerun)", flush=True)
+        return {"skipped_cached": [model]}
+    t0 = time.time()
+    prob = GS.make_problem(project, model, normalize=normalize, criteria=criteria)
+    print(f"\n[harness] global {method} {model}: {prob.n} free parameters over {prob.n_energies} energies, "
+          f"best χ² {prob.info['chi2']:.6g} (sampled χ² {prob.chi2():.6g}, normalize={normalize}), "
+          f"build {time.time() - t0:.0f}s", flush=True)
+    t1 = time.time()
+    if method == "nuts":
+        res = GS.run_global_nuts(prob, progress=False, **p)
+        summ = res.summary()
+        stats = {"converged": bool(getattr(res, "converged", False)),
+                 "total_samples": int(getattr(res, "total_samples", res.n_samples)),
+                 "rhat_max": float(summ["r_hat"].max()), "ess_min": float(summ["ess"].min()),
+                 "acceptance_rate": res.acceptance_rate(), "divergence_fraction": res.divergence_fraction()}
+        median = summ["median"].to_dict()
+    else:
+        res = GS.run_global_jaxns(prob, verbose=True, **p)
+        stats = {"log_Z_mean": float(res.log_Z_mean), "log_Z_std": float(res.log_Z_std), "ESS": float(res.ESS),
+                 "H_mean": float(res.H_mean), "likelihood_evaluations": int(res.total_likelihood_evaluations)}
+        median = dict(zip(res.param_names, map(float, res.posterior_median)))
+    elapsed = time.time() - t1
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    (save_mcmc if method == "nuts" else save_jaxns)(path, res)
+    meta = {"method": method, "model": model, "global": True, "sample": ns, "params": job["params"], "job_id": job["id"],
+            "fit_runs": {str(k): v for k, v in prob.info["runs"].items()}, "recipe_hash": prob.info["recipe_hash"],
+            "chi2_best": prob.info["chi2"], "normalize": normalize, "n_energies": prob.n_energies,
+            "energies": [float(e) for e in prob.g["energy_list"]], "param_names": prob.names,
+            "posterior_median": median, "elapsed_sec": round(elapsed, 1), **stats}
+    with open(os.path.splitext(path)[0] + ".json", "w") as fh:
+        json.dump(meta, fh, indent=2, default=float)
+    print(f"[harness] global {method} {model} done in {elapsed:.0f}s: "
+          + ", ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items()), flush=True)
+    outputs = {"global": {k: meta[k] for k in stats} | {"elapsed_sec": meta["elapsed_sec"], "file": path}}
+    J.update_job(project, job["id"], outputs=outputs)
     return outputs
 
 

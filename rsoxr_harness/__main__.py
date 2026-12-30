@@ -124,9 +124,9 @@ def cmd_run(a):
     if a.h5 is None:
         for m in models:
             p.get_model(m)                  # fail early on unknown names
-        if k in ("nuts", "jaxns") and p.get_model(models[0]).is_linked:
-            print(f"error: {models[0]} is energy-linked; global {k} is not built yet "
-                  f"(M6 step 2)", file=sys.stderr)
+        if k in ("nuts", "jaxns") and p.get_model(models[0]).is_linked and (a.energies or a.erange):
+            print(f"error: {models[0]} is energy-linked and is sampled over all its energies at once "
+                  f"(drop --energies/--erange)", file=sys.stderr)
             return 2
     if k == "fit":
         if a.h5:
@@ -606,6 +606,14 @@ def cmd_unc(a):
                            "display.float_format", "{:.4g}".format):
         for m in models:
             for method in ("nuts", "jaxns"):
+                gm = A.global_uncertainty(p, m, method, ns)
+                if gm is not None:
+                    keys = (["log_Z_mean", "log_Z_std", "ESS", "H_mean", "likelihood_evaluations"] if method == "jaxns"
+                            else ["converged", "rhat_max", "ess_min", "divergence_fraction", "total_samples"])
+                    print(f"\n{m} {method} GLOBAL ({gm['n_energies']} energies, {len(gm['param_names'])} parameters, "
+                          f"normalize={gm['normalize']}, {gm['elapsed_sec']:g}s)")
+                    print("  " + ", ".join(f"{k}={gm.get(k):.4g}" if isinstance(gm.get(k), float) else f"{k}={gm.get(k)}"
+                                           for k in keys))
                 metas = A.cached_uncertainty(p, m, method, ns)
                 if not metas:
                     continue

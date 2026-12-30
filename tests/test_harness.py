@@ -2405,6 +2405,50 @@ def test_global_residual_and_lm_refit():
     assert cl < c_start and info["nfev"] > 1 and np.all(xl >= b.bounds[:, 0] - 1e-12) and np.all(xl <= b.bounds[:, 1] + 1e-12)
 
 
+def test_global_sampling_linked():
+    """global_sampling: log-likelihood = −½ Σ r² (= −½ the CMA-ES fitness unnormalised, per-energy 1/n_q when normalised), finite
+    gradient; `run nuts / jaxns` on an energy-linked model go through the global pathway (stored under <method>_global.*),
+    the per-energy samplers of an unlinked model are unchanged, and `unc` / analysis readers see the result."""
+    import jax
+    import jax.numpy as jnp
+    from rsoxr_harness.__main__ import main
+    from rsoxr_harness import analysis as A, global_sampling as GS
+    p = synthetic()
+    _m1(p)
+    p.derive("Model1", "GS1", [{"op": "link", "layer": "Film"}, {"op": "link", "layer": "SiO2", "params": "thickness"},
+                               {"op": "link_energies", "erange": [279, 291]}], overwrite=True)
+    assert main(["run", "fit", "-p", p.path, "--models", "GS1"] + _TINY) == 0
+    prob = GS.make_problem(p, "GS1", normalize=False)
+    x = jnp.asarray(prob.x0)
+    f = float(prob.builder.fitness(prob.x0[None, :])[0])
+    assert abs(-2.0 * float(prob.log_like(x)) / f - 1.0) < 1e-3, (float(prob.log_like(x)), f)
+    pn = GS.GlobalProblem(prob.g, prob.x0, normalize=True)
+    rr = np.asarray(prob.residual(x)).reshape(pn.n_energies, -1)
+    want = float(np.sum(rr ** 2 / pn.n_q[:, None]))
+    assert abs(-2.0 * float(pn.log_like(x)) / want - 1.0) < 1e-9
+    gr = np.asarray(jax.grad(pn.log_like)(x))
+    assert gr.shape == (pn.n,) and np.all(np.isfinite(gr))
+    assert pn.names == prob.names and len(set(pn.unique_prior_names())) == pn.n
+    tiny_n = {k: v for k, v in _TINY_NUTS.items() if k != "normalize"}
+    job = _sample(p, "nuts", "GS1", [280.0, 285.0, 290.0], tiny_n, force=False, criteria="best", normalize=True)
+    assert os.path.exists(p.gunc_path("GS1", "nuts")) and not os.path.exists(p.unc_path("GS1", "nuts", 285.0))
+    meta, res = A.global_uncertainty(p, "GS1", "nuts", load=True)
+    assert meta["global"] and meta["n_energies"] == 3 and res.samples_bounded.shape[-1] == len(meta["param_names"])
+    lb, ub = prob.lb, prob.ub
+    assert np.all(res.samples_bounded >= lb - 1e-9) and np.all(res.samples_bounded <= ub + 1e-9)
+    tiny_j = {k: v for k, v in _TINY_JAXNS.items() if k != "normalize"}
+    _sample(p, "jaxns", "GS1", [280.0, 285.0, 290.0], tiny_j, force=False, criteria="best", normalize=True)
+    mj, rj = A.global_uncertainty(p, "GS1", "jaxns", load=True)
+    assert np.isfinite(mj["log_Z_mean"]) and rj.samples.shape[1] == pn.n
+    tab = A.global_posterior_table(p, "GS1", "jaxns")
+    assert list(tab.columns) == ["param", "median", "lo", "hi", "std"] and len(tab) == pn.n
+    assert main(["unc", "-p", p.path, "--models", "GS1"]) == 0
+    assert main(["run", "nuts", "-p", p.path, "--models", "GS1", "--energies", "285"]) == 2      # all energies at once
+    # cached: a second job is a no-op, --force reruns
+    j2 = _sample(p, "nuts", "GS1", [280.0, 285.0, 290.0], tiny_n, force=False, criteria="best", normalize=True)
+    assert j2["outputs"].get("skipped_cached")
+
+
 def test_free_composition_matches_fixed_route_and_recovers_truth():
     """optics.peaks.composition (free atom counts + density, evaluated on the device from per-element tables):
     (a) with every composition coefficient fixed it equals the fixed kk formula / density route (reference='composition');

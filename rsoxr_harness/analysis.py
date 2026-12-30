@@ -220,6 +220,37 @@ def cached_uncertainty(project, model, method, ns=None):
     return dict(sorted(out.items()))
 
 
+def global_uncertainty(project, model, method, ns=None, load=False):
+    """Meta dict (or (meta, loaded result) with load=True) of the global posterior of an energy-linked model
+    (global_sampling), None if not sampled."""
+    import json
+    import os
+    ns = ns or project.sample_name
+    path = project.gunc_path(model, method, ns)
+    js = os.path.splitext(path)[0] + ".json"
+    if not (os.path.exists(path) and os.path.exists(js)):
+        return None
+    with open(js) as fh:
+        meta = json.load(fh)
+    if not load:
+        return meta
+    from Plotting_Refl import load_mcmc, load_jaxns
+    return meta, (load_mcmc if method == "nuts" else load_jaxns)(path)
+
+
+def global_posterior_table(project, model, method, ns=None):
+    """DataFrame param, median, lo (2.5%), hi (97.5%), std of the global posterior; shared and per-energy parameters
+    are one row each (per-energy names repeat once per energy, in the order of the global parameter vector)."""
+    import pandas as pd
+    got = global_uncertainty(project, model, method, ns, load=True)
+    if got is None:
+        return pd.DataFrame()
+    _, r = got
+    flat = (r.samples_bounded.reshape(-1, r.samples_bounded.shape[-1]) if method == "nuts" else r.samples)
+    return pd.DataFrame({"param": r.param_names, "median": np.median(flat, 0), "lo": np.percentile(flat, 2.5, axis=0),
+                         "hi": np.percentile(flat, 97.5, axis=0), "std": flat.std(0)})
+
+
 def load_uncertainty(project, model, method, energies=None, ns=None):
     """{energy: loaded result} (Plotting_Refl.load_mcmc / load_jaxns)."""
     from Plotting_Refl import load_mcmc, load_jaxns
