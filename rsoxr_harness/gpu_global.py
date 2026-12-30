@@ -64,6 +64,42 @@ class FastGlobalFitness:
             return jnp.concatenate(parts)
 
         self._fit = _fit
+        self._idx_j = idx_j
+
+    def residual_jax(self):
+        """→ r(x): (n_global,) → (n_energies · max_nq,) weighted residuals of the same χ² (Σ r² = fitness), masked points = 0,
+        in float64 (the Parratt kernel of the fp64 path), for one parameter vector — the input of the on-device
+        Levenberg–Marquardt (`rsoxr_harness.lm`).  Smeared / unsmeared × log / linear as the objectives dictate."""
+        import jax
+        import jax.numpy as jnp
+        from jax import vmap
+        import gpu_reflect as GR
+        mb, idx_j = self.mb, self._idx_j
+        m = mb._mask_gpu
+        smear, log = mb.use_smearing, mb.use_log
+        if smear:
+            def model(qq, combo, lay, sc, bk):
+                return GR._jabeles_smeared_pos(qq, combo, lay, sc, bk)
+        else:
+            def model(qq, combo, lay, sc, bk):
+                return GR._jabeles_pos(qq, lay, sc, bk)
+
+        def one(q, combo, y, ye, mk, lay, sc, bk):
+            mod = model(q, combo, lay, sc, bk)
+            if log:
+                mod = jnp.log10(jnp.maximum(mod, 1e-100))
+            return mk * (y - mod) / ye
+
+        q = mb._q_quad_pad_gpu if smear else mb._q_pad_gpu
+        y, ye = (mb._y_log_pad_gpu, mb._y_err_log_pad_gpu) if log else (mb._y_pad_gpu, mb._y_err_pad_gpu)
+        combo = mb._combo_gpu if smear else jnp.zeros(1)
+
+        def residual(x):
+            pop = jnp.transpose(x[None, :][:, idx_j], (1, 0, 2))             # (E, 1, n_free)
+            layers, scale, bkg = mb._scatter_fn(pop)
+            r = vmap(one, in_axes=(0, None, 0, 0, 0, 0, 0, 0))(q, combo, y, ye, m, layers[:, 0], scale[:, 0], bkg[:, 0])
+            return r.reshape(-1)
+        return residual
 
     def fitness_jax(self, pop):
         return self._fit(pop)

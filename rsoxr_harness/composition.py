@@ -64,6 +64,32 @@ def fit_recipe(project, recipe, x_start=None, popsize=500, gens=4000, seed=0, si
                          "elapsed": time.time() - t0}
 
 
+def fit_recipe_lm(project, recipe, x_start=None, max_nfev=80, jac_chunk=None, log=None):
+    """Local on-device bounded Levenberg–Marquardt of a linked recipe from x_start (nothing is saved): the warm-started
+    refit at a nearby density / formula.  float64 Parratt kernel, residuals of the same χ² as the CMA-ES objective.
+    The compiled program has the problem's constants hoisted to arguments (`lm_fit`), so a new density / formula of the
+    same structure is served from the persistent compile cache.  → (x, chi2, info dict(nfev, njev, status, elapsed))."""
+    import numpy as np
+    from .gpu_global import FastGlobalFitness
+    from .lm import lm_fit
+    t0 = time.time()
+    g = project.build_global(recipe)
+    x0 = np.array([q.value for q in g["global_objective"].varying_parameters()], float)
+    if x_start is not None:
+        if len(x_start) != len(x0):
+            raise ValueError("x_start has a different length (recipe structure changed)")
+        x0 = np.asarray(x_start, float)
+    t1 = time.time()
+    b = FastGlobalFitness(g)
+    lb, ub = b.bounds[:, 0], b.bounds[:, 1]
+    t2 = time.time()
+    x, cost, nfev, status, njev, info = lm_fit(b.residual_jax(), x0, lb, ub, np.ones(len(x0), bool), max_nfev,
+                                               jac_chunk=jac_chunk, sparse=False, stages=None)
+    return x, 2.0 * float(cost), {"nfev": nfev, "njev": njev, "status": status, "n_global": b.n_global,
+                                  "param_names": b.param_names, "elapsed": time.time() - t0,
+                                  "t_build": t1 - t0, "t_fitness": t2 - t1, "t_lm": time.time() - t2}
+
+
 def _fit_at(project, recipe, layer, formula, density, x_start, kw, log):
     r = with_composition(recipe, layer, formula, density)
     x, c, info = fit_recipe(project, r, x_start=x_start, **kw)

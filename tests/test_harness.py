@@ -2376,6 +2376,35 @@ def test_optics_reference_composition_levels():
     assert len(rows) == 2 and all(np.isfinite(q["chi2"]) for q in rows)
 
 
+def test_global_residual_and_lm_refit():
+    """FastGlobalFitness.residual_jax: Σ r² equals the CMA-ES fitness (fp64 vs fp32 Parratt, 1e-3) and composition.fit_recipe_lm
+    (on-device bounded LM of the linked recipe, nothing saved) lowers χ² from a perturbed start."""
+    try:
+        import kkcalc.kk_response  # noqa: F401
+    except ImportError:
+        print("      (skipped: kkcalc fork not installed)")
+        return
+    import jax.numpy as jnp
+    from rsoxr_harness import composition as CO
+    from rsoxr_harness.gpu_global import FastGlobalFitness
+    p = synthetic()
+    _optics_peak_model(p)
+    r = _optics_exact_recipe("OLM")
+    r.layers[1].optics["peaks"].update(reference="model", window=[270.0, 300.0])
+    p.add_model(r, overwrite=True)
+    g = p.build_global(r)
+    b = FastGlobalFitness(g)
+    x = np.array([q.value for q in g["global_objective"].varying_parameters()], float)
+    rr = np.asarray(b.residual_jax()(jnp.asarray(x)))
+    f = float(b.fitness(x[None, :])[0])
+    assert abs(float(np.sum(rr ** 2)) / f - 1.0) < 1e-3, (float(np.sum(rr ** 2)), f)
+    rng = np.random.default_rng(3)
+    xs = np.clip(x + 0.02 * (b.bounds[:, 1] - b.bounds[:, 0]) * rng.standard_normal(x.size), b.bounds[:, 0], b.bounds[:, 1])
+    c_start = float(np.sum(np.asarray(b.residual_jax()(jnp.asarray(xs))) ** 2))
+    xl, cl, info = CO.fit_recipe_lm(p, r, x_start=xs, max_nfev=40)
+    assert cl < c_start and info["nfev"] > 1 and np.all(xl >= b.bounds[:, 0] - 1e-12) and np.all(xl <= b.bounds[:, 1] + 1e-12)
+
+
 def test_optics_exact_global_fit_recovers_large_shift():
     """Global CMA-ES with exact building-block peaks recovers a peak shift (0.7 eV on a 1.5 eV FWHM peak) and a width
     change that the first-order terms cannot represent; one value per coefficient at every energy; reload reproduces chi2."""
