@@ -2663,6 +2663,26 @@ def test_multi_edge_building_block_and_link_groups():
         gotg = dict(zip(ig["param_names"], xg))
         assert abs(gotg["Film - thick@C"] - 250.0) < 3.0 and abs(gotg["Film - thick@O"] - 258.0) < 3.0, gotg
         assert abs(gotg["Film - rho"] - 1.25) < 0.06, gotg
+        # (f) per-group instrument / layer settings
+        rs = R.group_settings(p2.get_model("GFIT"), "O", instrument={"dq": 1.23, "scale_bounds": (0.5, 2.0)},
+                              layers={"Film": {"thickness_bounds": (240.0, 270.0, True)}})
+        rs.name = "GSET"
+        assert rs.physics_hash() != p2.get_model("GFIT").physics_hash()
+        p2.add_model(rs, overwrite=True)
+        gS = p2.build_global("GSET")
+        sh = gS["shared_params"]
+        assert (sh[("Film", "thickness@O")].bounds.lb, sh[("Film", "thickness@C")].bounds.lb) == (240.0, 230.0)
+        dqs = {e: float(o.model.dq.value) for e, o in zip(gS["energy_list"], gS["objectives"])}
+        assert all(abs(v - 1.23) < 1e-9 for e, v in dqs.items() if e > 500) and all(abs(v - 1.23) > 1e-3 for e, v in dqs.items() if e < 300), dqs
+        assert "group 'O' settings" in R.layer_table(p2.get_model("GSET"))
+        xs_, cs_, is_ = CO.fit_recipe_lm(p2, p2.get_model("GSET"), max_nfev=100)
+        assert np.isfinite(cs_)
+        try:
+            p2.add_model(R.group_settings(p2.get_model("FREE") if "FREE" in p2.cfg["models"] else p2.get_model("GFIT"), "X",
+                                          instrument={"dq": 1.0}), overwrite=True)
+            raise AssertionError("group_settings for an unknown group accepted")
+        except Exception as ex_:
+            assert "not a link group" in str(ex_), ex_
         # a model with a group missing an energy is rejected on save
         try:
             p2.add_model(recipe("GBAD", {"C": 8, "H": 8, "O": 3}, 1.25, groups={"C": [{"erange": [270.0, 300.0]}]}), overwrite=True)

@@ -863,11 +863,23 @@ class FitProject:
         from batch import generate_batch_models
         r = model if isinstance(model, R.ModelRecipe) else self.get_model(model)
         data_dict, elist = self.load_data(energies)
-        kw = r.to_generate_kwargs(self.material_arrays(r.materials_used()))
+        marr = self.material_arrays(r.materials_used())
+        gmap = {}                                  # energy -> link group whose settings (instrument / layer bounds) apply
+        if r.group_settings and (r.links or {}).get("groups"):
+            for g, v in r.links["groups"].items():
+                if g in r.group_settings:
+                    gmap.update({e: g for e in elist if any(abs(e - x) < 1e-6 for x in v)})
+        parts = {}
+        for e in elist:
+            parts.setdefault(gmap.get(e), []).append(e)
+        models, structures, objectives = {}, {}, {}
         with _quiet(verbose) as buf:
-            models, structures, objectives = generate_batch_models(
-                data_dict=data_dict, energy_list=elist,
-                sample_name=self.sample_name, verbose=True, **kw)
+            for g, es in parts.items():                # one generate call per settings group (a single call when there are none)
+                kw = R.effective_recipe(r, g).to_generate_kwargs(marr)
+                m_, s_, o_ = generate_batch_models(
+                    data_dict={e: data_dict[e] for e in es} if g is not None or len(parts) > 1 else data_dict,
+                    energy_list=es, sample_name=self.sample_name, verbose=True, **kw)
+                models.update(m_), structures.update(s_), objectives.update(o_)
         missing = [e for e in elist if e not in objectives]
         seed_report = None
         optics = {"shared": {}, "info": {}}

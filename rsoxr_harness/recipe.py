@@ -384,6 +384,8 @@ class ModelRecipe:
     seed: dict | None = None      # {"model", "criteria", "runs": {E: run}}
     links: dict | None = None     # {"params": {layer: [thickness|roughness]},
                                   #  "energies": [E, ...] | None (= all data)}
+    group_settings: dict | None = None   # {group: {"instrument": {field: value}, "layers": {layer: {field: value}}}} — per
+                                         # link group (links.groups) overrides of the instrument / layer start values and bounds
 
     def __post_init__(self):
         self.layers = [l if isinstance(l, LayerSpec) else LayerSpec.from_json(l)
@@ -393,6 +395,7 @@ class ModelRecipe:
         self.overrides = sorted((_norm_override(o) for o in self.overrides),
                                 key=lambda o: (o["energy"], o["layer"]))
         self.links = _norm_links(self.links)
+        self.group_settings = _norm_group_settings(self.group_settings)
 
     @property
     def has_shared_optics(self):
@@ -442,6 +445,7 @@ class ModelRecipe:
             **({"overrides": copy.deepcopy(self.overrides)} if self.overrides else {}),
             **({"seed": copy.deepcopy(self.seed)} if self.seed else {}),
             **({"links": copy.deepcopy(self.links)} if self.links else {}),
+            **({"group_settings": copy.deepcopy(self.group_settings)} if self.group_settings else {}),
         }
 
     @classmethod
@@ -451,7 +455,7 @@ class ModelRecipe:
                    parent=d.get("parent"), ops=d.get("ops", []),
                    description=d.get("description", ""),
                    overrides=d.get("overrides", []), seed=d.get("seed"),
-                   links=d.get("links"))
+                   links=d.get("links"), group_settings=d.get("group_settings"))
 
     def physics_hash(self):
         """Hash of what determines the objectives (layers + instrument)."""
@@ -466,6 +470,8 @@ class ModelRecipe:
                     d["seed"][k] = self.seed[k]
         if self.links:
             d["links"] = self.links
+        if self.group_settings:
+            d["group_settings"] = self.group_settings
         payload = json.dumps(d, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -538,6 +544,11 @@ def remove_layer(r, name):
     out = copy.deepcopy(r)
     out.layers.pop(out.index(name))
     out.overrides = [o for o in out.overrides if o["layer"] != name]
+    if out.group_settings:
+        gs = copy.deepcopy(out.group_settings)
+        for v in gs.values():
+            (v.get("layers") or {}).pop(name, None)
+        out.group_settings = _norm_group_settings(gs)
     if out.links:
         out.links["params"].pop(name, None)
         out.links = _norm_links(out.links)
@@ -708,6 +719,69 @@ def link_groups(r, groups=None):
     else:
         cur.pop("groups", None)
     out.links = _norm_links(cur)
+    return out
+
+
+def _norm_group_settings(d):
+    """{group: {"instrument": {...}, "layers": {layer: {...}}}} with the fields checked; empty groups dropped."""
+    if not d:
+        return None
+    out = {}
+    for g, v in d.items():
+        v = dict(v)
+        bad = set(v) - {"instrument", "layers"}
+        if bad:
+            raise ValueError(f"group_settings '{g}': unknown key(s) {sorted(bad)} (instrument, layers)")
+        ins = dict(v.get("instrument") or {})
+        badi = set(ins) - _INSTR_FIELDS
+        if badi:
+            raise ValueError(f"group_settings '{g}': unknown instrument field(s) {sorted(badi)}")
+        lay = {}
+        for l, kw in (v.get("layers") or {}).items():
+            kw = dict(kw)
+            _check_layer_fields(kw)
+            if kw:
+                lay[str(l)] = kw
+        ent = {}
+        if ins:
+            ent["instrument"] = ins
+        if lay:
+            ent["layers"] = lay
+        if ent:
+            out[str(g)] = ent
+    return out or None
+
+
+def group_settings(r, group, instrument=None, layers=None):
+    """
+    For the energies of link group `group` (see link_groups) use other instrument settings (dq, scale / bkg start and bounds, ...)
+    and/or other layer start values and bounds (thickness, thickness_bounds, roughness_bounds, sld_offset, ...) than the model's
+    — e.g. carbon- and oxygen-edge data of one sample taken with different resolution and with different thickness ranges.
+    Merges with earlier settings of the group.  instrument={field: value}, layers={layer: {field: value}}.
+    """
+    out = copy.deepcopy(r)
+    cur = copy.deepcopy(out.group_settings) or {}
+    ent = cur.setdefault(str(group), {})
+    if instrument:
+        ent.setdefault("instrument", {}).update(instrument)
+    for l, kw in (layers or {}).items():
+        r.layer(l)
+        ent.setdefault("layers", {}).setdefault(l, {}).update(kw)
+    out.group_settings = _norm_group_settings(cur)
+    return out
+
+
+def effective_recipe(r, group=None):
+    """The recipe as built for the energies of link group `group`: the model with that group's instrument / layer settings applied."""
+    gs = (r.group_settings or {}).get(group) if group is not None else None
+    if not gs:
+        return r
+    out = copy.deepcopy(r)
+    if gs.get("instrument"):
+        out = set_instrument(out, **gs["instrument"])
+    for l, kw in (gs.get("layers") or {}).items():
+        out = set_layer(out, l, **kw)
+    out.group_settings = None
     return out
 
 
@@ -894,6 +968,7 @@ OPS = {
     "unlink": unlink,
     "link_energies": link_energies,
     "link_groups": link_groups,
+    "group_settings": group_settings,
 }
 
 
@@ -977,7 +1052,10 @@ def validate(r, known_materials=None):
                    [l.optics["scale"]] + [m["coef"] for m in l.optics["mix"]]) \
                 and not (l.optics["peaks"] and (l.optics["peaks"]["height"]
                                                 or l.optics["peaks"]["pos_flex"]
-                                                or l.optics["peaks"]["fwhm_flex"])):
+                                                or l.optics["peaks"]["fwhm_flex"]
+                                                or l.optics["peaks"].get("composition")
+                                                or any(e[k] for e in l.optics["peaks"].get("edges") or []
+                                                       for k in ("height", "pos_flex", "fwhm_flex")))):
             warnings.append(f"layer '{l.name}': optics has no free coefficient "
                             f"(the layer is just its reference table)")
     for o in r.overrides:
@@ -1019,6 +1097,12 @@ def validate(r, known_materials=None):
         if r.links["params"] and r.links.get("energies") is not None \
                 and len(r.links["energies"]) < 2:
             errors.append("a global fit needs at least 2 link energies")
+    for g, v in (r.group_settings or {}).items():
+        if not (r.links and g in (r.links.get("groups") or {})):
+            errors.append(f"group_settings names group '{g}', which is not a link group (link_groups op)")
+        for l in (v.get("layers") or {}):
+            if l not in names:
+                errors.append(f"group_settings '{g}' names missing layer '{l}'")
     return errors, warnings
 
 
@@ -1076,6 +1160,13 @@ def layer_table(r):
         lines.append("seed " + _fmt_seed(r.seed))
     if r.links:
         lines.append("links " + _fmt_links(r.links))
+    for g, v in (r.group_settings or {}).items():
+        bits = []
+        if v.get("instrument"):
+            bits.append("instrument " + ", ".join(f"{k}={x}" for k, x in v["instrument"].items()))
+        for l, kw in (v.get("layers") or {}).items():
+            bits.append(f"{l}: " + ", ".join(f"{k}={x}" for k, x in kw.items()))
+        lines.append(f"group '{g}' settings: " + "; ".join(bits))
     return "\n".join(lines)
 
 
