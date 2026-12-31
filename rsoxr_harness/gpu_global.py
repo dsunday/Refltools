@@ -31,51 +31,90 @@ class FastGlobalFitness:
         gparams = list(g["global_objective"].varying_parameters())
         gid = {id(p): i for i, p in enumerate(gparams)}
         local = [extract_free_params(o) for o in objs]
-        n = {len(l) for l in local}
-        if len(n) != 1:
-            raise ValueError(f"energies have different numbers of free parameters {n}")
         role = lambda n: n.split("@")[0]               # thickness shared per energy group: 'SOC - thick@C' / '@O' are the same role
-        names0 = [role(p.name) for p in local[0]]
-        for e, l in zip(elist, local):
-            if [role(p.name) for p in l] != names0:
-                raise ValueError(f"{e:g} eV free-parameter layout differs from {elist[0]:g} eV")
-        self.idx = np.array([[gid[id(p)] for p in l] for l in local], dtype=np.int32)
+        sigs = [tuple(role(p.name) for p in l) for l in local]
+        # energies with one free-parameter layout are batched together; groups with different layouts (e.g. per-energy
+        # SiO2 offsets on the oxygen data only) get their own batch builder, and their fitness / residuals are summed / joined
+        order = []
+        for s_ in sigs:
+            if s_ not in order:
+                order.append(s_)
         self.n_global = len(gparams)
         self.param_names = [p.name for p in gparams]
         self.bounds = get_bounds_array(gparams)
-        # float32 Abeles, as the per-energy CMA-ES uses (fp64 is a small
-        # fraction of fp32 throughput on these GPUs); reported χ² always
-        # comes from refnx in float64
-        self.mb = ModelsBatchBuilder(dict(zip(elist, objs)), elist,
-                                     use_f32_abeles=f32,
-                                     normalize_by_n_q=normalize_by_n_q)
-        idx_j = jnp.asarray(self.idx)
-        mb = self.mb
+        idx_all = [[gid[id(p)] for p in l] for l in local]
+        self.parts = []
+        for sg in order:
+            ix = [i for i, s_ in enumerate(sigs) if s_ == sg]
+            idx = np.array([idx_all[i] for i in ix], dtype=np.int32)
+            # float32 Abeles, as the per-energy CMA-ES uses (fp64 is a small fraction of fp32 throughput on these
+            # GPUs); reported χ² always comes from refnx in float64
+            mb = ModelsBatchBuilder({elist[i]: objs[i] for i in ix}, [elist[i] for i in ix],
+                                    use_f32_abeles=f32, normalize_by_n_q=normalize_by_n_q)
+            self.parts.append({"ix": ix, "idx": idx, "idx_j": jnp.asarray(idx), "mb": mb})
+        self.energy_order = [i for pt in self.parts for i in pt["ix"]]      # residual / n_q order (partition by partition)
+        first = self.parts[0]
+        self.mb, self.idx, self._idx_j = first["mb"], first["idx"], first["idx_j"]     # single-layout callers
+        if len(self.parts) == 1:
+            self.idx = np.array(idx_all, dtype=np.int32)
 
-        # gather in its own jit; χ² kernels as the per-energy CMA-ES calls them
-        @jax.jit
-        def _gather(pop):                    # (P, G) → (E, P, n_free)
-            return jnp.transpose(pop[:, idx_j], (1, 0, 2))
+        def make_fit(pt):
+            idx_j, mb = pt["idx_j"], pt["mb"]
+
+            # gather in its own jit; χ² kernels as the per-energy CMA-ES calls them
+            @jax.jit
+            def _gather(pop):                    # (P, G) → (E, P, n_free)
+                return jnp.transpose(pop[:, idx_j], (1, 0, 2))
+
+            def fit(pop):
+                # population chunks bound the smeared (E, chunk, n_quad_q) complex intermediates
+                # (fp64 at 500 × 28 energies ran out of GPU memory)
+                out = [jnp.sum(mb.fitness_jax(_gather(pop[i:i + chunk])), axis=0)
+                       for i in range(0, pop.shape[0], chunk)]
+                return jnp.concatenate(out)
+            return fit
+
+        fits = [make_fit(pt) for pt in self.parts]
 
         def _fit(pop):
-            # population chunks bound the smeared (E, chunk, n_quad_q) complex
-            # intermediates (fp64 at 500 × 28 energies ran out of GPU memory)
-            parts = [jnp.sum(mb.fitness_jax(_gather(pop[i:i + chunk])), axis=0)
-                     for i in range(0, pop.shape[0], chunk)]
-            return jnp.concatenate(parts)
+            tot = fits[0](pop)
+            for f in fits[1:]:
+                tot = tot + f(pop)
+            return tot
 
         self._fit = _fit
-        self._idx_j = idx_j
+
+    def points_per_energy(self):
+        """Unmasked data points per energy, in residual order (partition by partition)."""
+        return np.concatenate([np.asarray(pt["mb"]._mask_gpu).sum(axis=1) for pt in self.parts])
+
+    def residual_weights(self, normalize=True):
+        """Per-element weight of `residual_jax()` (1/√n_q of the owning energy when normalize, else 1), same length as the residual."""
+        out = []
+        for pt in self.parts:
+            m = np.asarray(pt["mb"]._mask_gpu)
+            nq = m.sum(axis=1)
+            w = 1.0 / np.sqrt(np.maximum(nq, 1)) if normalize else np.ones(len(nq))
+            out.append(np.repeat(w, m.shape[1]))
+        return np.concatenate(out)
 
     def residual_jax(self):
-        """→ r(x): (n_global,) → (n_energies · max_nq,) weighted residuals of the same χ² (Σ r² = fitness), masked points = 0,
+        """→ r(x): (n_global,) → (Σ_energies max_nq,) weighted residuals of the same χ² (Σ r² = fitness), masked points = 0,
         in float64 (the Parratt kernel of the fp64 path), for one parameter vector — the input of the on-device
-        Levenberg–Marquardt (`rsoxr_harness.lm`).  Smeared / unsmeared × log / linear as the objectives dictate."""
+        Levenberg–Marquardt (`rsoxr_harness.lm`).  Smeared / unsmeared × log / linear as the objectives dictate.
+        Residual order: partition by partition (= energy order for a single free-parameter layout)."""
+        fns = [self._residual_part(pt) for pt in self.parts]
+        if len(fns) == 1:
+            return fns[0]
+        import jax.numpy as jnp
+        return lambda x: jnp.concatenate([f(x) for f in fns])
+
+    def _residual_part(self, pt):
         import jax
         import jax.numpy as jnp
         from jax import vmap
         import gpu_reflect as GR
-        mb, idx_j = self.mb, self._idx_j
+        mb, idx_j = pt["mb"], pt["idx_j"]
         # the un-jitted scatter: a nested jit keeps its closed-over arrays inside its own jaxpr, out of reach of the hoisting
         # in `lm_fit` (every new density / formula would then be a new compiled program)
         scatter = getattr(mb._scatter_fn, "__wrapped__", mb._scatter_fn)

@@ -2685,6 +2685,22 @@ def test_multi_edge_building_block_and_link_groups():
             raise AssertionError("group_settings for an unknown group accepted")
         except Exception as ex_:
             assert "not a link group" in str(ex_), ex_
+        # (g) different free-parameter layouts per group: SiO2 SLD offsets free on the O-edge energies only
+        ro = R.group_settings(p2.get_model("GFIT"), "O",
+                              layers={"SiO2": {"sld_offset": R.pm_offset(0.5, 0.2)}})
+        ro.name = "GOFF"
+        p2.add_model(ro, overwrite=True)
+        gO = p2.build_global("GOFF")
+        bO = FastGlobalFitness(gO)
+        n_oe = sum(1 for e in gO["energy_list"] if e > 500)
+        assert len(bO.parts) == 2 and sorted(len(pt["ix"]) for pt in bO.parts) == sorted([n_oe, len(gO["energy_list"]) - n_oe])
+        assert bO.points_per_energy().shape == (len(gO["energy_list"]),)
+        x0_ = np.array([prm.value for prm in gO["global_objective"].varying_parameters()])
+        r_ = np.asarray(bO.residual_jax()(jnp.asarray(x0_)))
+        f_ = float(bO.fitness(x0_[None, :])[0])
+        assert r_.shape == bO.residual_weights().shape and abs(float(np.sum(r_ ** 2)) - f_) < 1e-3 * abs(f_) + 1e-9, (np.sum(r_ ** 2), f_)
+        xo_, co_, io_ = CO.fit_recipe_lm(p2, p2.get_model("GOFF"), max_nfev=100)
+        assert np.isfinite(co_) and len(io_["param_names"]) > len(is_["param_names"])
         # a model with a group missing an energy is rejected on save
         try:
             p2.add_model(recipe("GBAD", {"C": 8, "H": 8, "O": 3}, 1.25, groups={"C": [{"erange": [270.0, 300.0]}]}), overwrite=True)

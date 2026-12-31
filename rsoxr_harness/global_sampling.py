@@ -93,15 +93,15 @@ class GlobalProblem:
         self.x0 = np.asarray(x0, float)
         self.n = len(self.x0)
         self.residual = b.residual_jax()
-        nq = np.asarray(b.mb._mask_gpu).sum(axis=1)
+        nq = b.points_per_energy()
         self.n_q = nq
-        self._w = jnp.asarray(1.0 / np.sqrt(np.maximum(nq, 1)))[:, None] if self.normalize else None
+        self._w = jnp.asarray(b.residual_weights()) if self.normalize else None
         self.n_energies = len(nq)
 
     def weighted_residual(self, x):
         r = self.residual(x)
         if self._w is not None:
-            r = (r.reshape(self.n_energies, -1) * self._w).reshape(-1)
+            r = r * self._w
         return r
 
     def log_like(self, x):
